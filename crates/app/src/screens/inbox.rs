@@ -860,6 +860,8 @@ impl Render for Inbox {
         if now.channels.is_empty() {
             return screen
                 .flex_col()
+                // The list is where shortcuts start from, and it is not here yet.
+                .track_focus(&self.list_focus)
                 .child(header(cx).child(title("Inbox")))
                 .child(self.welcome(&now.tools, cx));
         }
