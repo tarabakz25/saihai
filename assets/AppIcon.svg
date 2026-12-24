@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<!-- Saihai (采配): the baton a commander raises, with its paper strips. -->
+<defs><linearGradient id="bg" gradientUnits="userSpaceOnUse" x1="0" y1="100" x2="0" y2="924"><stop offset="0" stop-color="#20202d"/><stop offset="1" stop-color="#0d0d12"/></linearGradient></defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+<rect x="103" y="103" width="818" height="818" rx="182" fill="none" stroke="#fff" stroke-opacity=".1" stroke-width="6"/>
+<g stroke="url(#bg)" stroke-width="28" stroke-linejoin="round" paint-order="stroke">
+  <path fill="#8790d6" d="M396 273A197 150 0 0 1 593 423V736L503 772V423A107 60 0 0 0 396 363Z"/>
+  <path fill="#b4befe" d="M396 273A315 215 0 0 1 711 488V676L621 712V488A225 125 0 0 0 396 363Z"/>
+  <path fill="#e4e7ff" d="M396 273A433 310 0 0 1 829 583V586L739 622V583A343 220 0 0 0 396 363Z"/>
+</g>
+<path d="M244 752L396 318" stroke="#fff" stroke-width="62" stroke-linecap="round"/>
+<circle cx="396" cy="318" r="60" fill="#fff"/>
+</svg>

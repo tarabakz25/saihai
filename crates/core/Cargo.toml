@@ -1,0 +1,32 @@
+[package]
+name = "saihai-core"
+description = "Saihai engine: channels, main agents, coding tasks, worktrees and the GitHub mirror. Knows nothing about the UI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+agent-client-protocol = { version = "=5.10.0", features = ["process"] }
+async-trait = "0.1.92"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+parking_lot = "0.13"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+similar = "3.3"
+uuid = { version = "1.30", features = ["v4"] }
+
+[dev-dependencies]
+# For the pretend agent in examples/.
+agent-client-protocol = { version = "=5.10.0", features = ["stdio"] }
+tempfile = "3.27"
+
+[lints]
+workspace = true
