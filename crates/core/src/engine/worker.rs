@@ -348,8 +348,10 @@ impl Worker {
         self.began = now();
         self.begun = false;
         self.keep();
+        let began = self.began;
         self.engine.update_live(&self.session_id, |live| {
             live.busy = true;
+            live.began = began;
             live.activity = "Starting".into();
         });
         let ready = self.ready(opening).await;

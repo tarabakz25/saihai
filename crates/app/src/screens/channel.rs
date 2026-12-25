@@ -30,8 +30,8 @@ pub struct ChannelScreen {
     entries: Arc<Vec<Entry>>,
     /// What the list shows, in step with `list`.
     rows: Vec<Row>,
-    /// The agent was at work when the rows were made.
-    busy: bool,
+    /// Since when the agent was at work when the rows were made.
+    since: Option<Millis>,
     opened: Opened,
     /// The line that was opened or closed since the list was last told.
     turned: Option<Key>,
@@ -57,7 +57,7 @@ impl ChannelScreen {
             log,
             entries: Arc::default(),
             rows: vec![],
-            busy: false,
+            since: None,
             opened: Opened::new(),
             turned: None,
             list,
@@ -70,18 +70,18 @@ impl ChannelScreen {
     fn follow(&mut self, now: &Snapshot, cx: &mut Context<Self>) {
         self.log.update(cx, |log, cx| log.refresh(cx));
         let log = self.log.read(cx);
-        let (entries, busy) = (log.entries.clone(), log.live(now).busy);
-        if Arc::ptr_eq(&entries, &self.entries) && busy == self.busy && self.turned.is_none() {
+        let (entries, since) = (log.entries.clone(), log.live(now).since());
+        if Arc::ptr_eq(&entries, &self.entries) && since == self.since && self.turned.is_none() {
             return;
         }
         let turned = self.turned.take();
-        let rows = rows(&entries, busy, &self.opened);
+        let rows = rows(&entries, since, &self.opened);
         work::follow(&self.list, &self.rows, &rows, |row| {
             let shown = entries.get(row.range());
             let key = shown.and_then(|all| all.first()).map(|e| row.key(e));
             shown == self.entries.get(row.range()) && (turned.is_none() || key != turned)
         });
-        (self.entries, self.rows, self.busy) = (entries, rows, busy);
+        (self.entries, self.rows, self.since) = (entries, rows, since);
     }
 
     /// Opens or closes a line of the log.

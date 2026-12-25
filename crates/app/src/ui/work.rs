@@ -142,6 +142,10 @@ pub fn follow<T: PartialEq>(list: &ListState, old: &[T], new: &[T], kept: impl F
     if old != new {
         list.splice(before + changed..before + old, new - changed);
     }
+    // The space above a row depends on the one before it.
+    if after > 0 && (old, new) != (0, 0) {
+        list.remeasure_items(before + new..before + new + 1);
+    }
 }
 
 fn worked(
@@ -284,14 +288,18 @@ fn outcome(step: &Step) -> Vec<AnyElement> {
     if let Some((added, removed)) = step.size() {
         parts.push(change_size(added, removed).into_any_element());
     }
+    let mut told = false;
     if let Some((passed, failed)) = step.tests {
         if passed > 0 || failed == 0 {
             parts.push(word(format!("{passed} passed"), GREEN));
         }
         if failed > 0 {
             parts.push(word(format!("{failed} failed"), RED));
+            told = true;
         }
-    } else if step.state == ToolState::Failed {
+    }
+    // Something else can go wrong after all tests have passed.
+    if step.state == ToolState::Failed && !told {
         parts.push(word("Failed".into(), RED));
     }
     parts

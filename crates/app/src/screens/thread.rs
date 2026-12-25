@@ -240,7 +240,7 @@ impl Thread {
         }
 
         let as_before = Arc::ptr_eq(&entries, &self.entries)
-            && live.busy == self.live.busy
+            && live.since() == self.live.since()
             && self.turned.is_none();
         let mut items: Vec<Item> = if as_before {
             self.items
@@ -249,7 +249,7 @@ impl Thread {
                 .cloned()
                 .collect()
         } else {
-            let rows = rows(&entries, live.busy, &self.opened);
+            let rows = rows(&entries, live.since(), &self.opened);
             rows.into_iter().map(Item::Row).collect()
         };
         items.extend(

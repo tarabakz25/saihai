@@ -718,11 +718,20 @@ pub struct RepoSync {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Live {
     pub busy: bool,
+    /// When it was given what it works on, or worked on last.
+    pub began: Millis,
     pub activity: String,
     /// What the agent is writing at the moment, not in the log yet.
     pub partial: String,
     /// Bumped whenever the session's log grows.
     pub revision: u64,
+}
+
+impl Live {
+    /// Since when the session has been at work, while it is.
+    pub fn since(&self) -> Option<Millis> {
+        self.busy.then_some(self.began)
+    }
 }
 
 /// Which of the tools the app relies on were found.

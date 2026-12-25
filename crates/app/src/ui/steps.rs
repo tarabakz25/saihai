@@ -74,21 +74,32 @@ fn is_open(opened: &Opened, part: Part, first: &Entry) -> bool {
     opened.get(&Key(part, first.at, first.seq)) == Some(&true)
 }
 
-/// The rows of a log. `busy` is whether its agent is working now.
-pub fn rows(entries: &[Entry], busy: bool, opened: &Opened) -> Vec<Row> {
+/// The rows of a log. `since` is when its agent got to work, while it is.
+pub fn rows(entries: &[Entry], since: Option<Millis>, opened: &Opened) -> Vec<Row> {
+    // Something said meanwhile may only be read after the turn, so it does not
+    // end the work before it. Work from before the turn is over, even if
+    // nobody wrote down when it ended.
+    let live = |part: &Range<usize>| match (since, entries[part.clone()].last()) {
+        (Some(since), Some(last)) => last.at >= since,
+        _ => false,
+    };
     let mut rows = Vec::new();
     let mut start = 0;
     for (index, entry) in entries.iter().enumerate() {
         let asked = is_asked(&entry.event);
         if asked || matches!(entry.event, Event::TurnEnded { .. }) {
-            turn(entries, start..index, false, opened, &mut rows);
+            let part = start..index;
+            let live = asked && live(&part);
+            turn(entries, part, live, opened, &mut rows);
             start = index + 1;
         }
         if asked {
             rows.push(Row::Entry(index));
         }
     }
-    turn(entries, start..entries.len(), busy, opened, &mut rows);
+    let part = start..entries.len();
+    let live = live(&part);
+    turn(entries, part, live, opened, &mut rows);
     rows
 }
 
@@ -210,14 +221,28 @@ fn folds(first: &Entry, tool: &ToolUse) -> bool {
         && matches!(&first.event, Event::Tool(first) if self::kind(first) == kind && first.state != ToolState::Failed)
 }
 
-/// A command that went well and has no test results to show.
+/// A command that went well and ran no tests.
 fn is_plain_command(event: &Event) -> bool {
     let Event::Tool(tool) = event else {
         return false;
     };
     kind(tool) == Kind::Command
         && tool.state == ToolState::Done
+        && !runs_tests(&tool.title)
         && test_counts(&tool.title, &tool.detail).is_none()
+}
+
+/// Whether a command is there to run tests, going by its words. Not all test
+/// runners say how many there were in a way that can be read.
+fn runs_tests(command: &str) -> bool {
+    const RUNNERS: [&str; 10] = [
+        "test", "tests", "--test", "nextest", "jest", "vitest", "mocha", "pytest", "rspec", "ctest",
+    ];
+    script(command).split_whitespace().any(|word| {
+        let name = word.rsplit('/').next().unwrap_or(word);
+        // "npm run test:unit"
+        RUNNERS.contains(&name) || name.starts_with("test:")
+    })
 }
 
 /// What sort of thing a step is.
@@ -486,7 +511,8 @@ fn place(title: &str) -> &str {
         .trim_matches('`')
 }
 
-/// Reads "12 passed; 0 failed" and its like from what a test command printed.
+/// Reads "12 passed; 0 failed", "# pass 12" and their like from what a test
+/// command printed.
 fn test_counts(command: &str, output: &str) -> Option<(u64, u64)> {
     if !command.contains("test") && !command.contains("jest") && !command.contains("spec") {
         return None;
@@ -496,6 +522,12 @@ fn test_counts(command: &str, output: &str) -> Option<(u64, u64)> {
             .split(|c: char| !c.is_alphanumeric())
             .filter(|w| !w.is_empty())
             .collect();
+        // Node, as TAP and otherwise.
+        if let [name, number] = words.as_slice()
+            && names.contains(name)
+        {
+            return number.parse().ok();
+        }
         words
             .windows(2)
             .rev()
@@ -569,7 +601,7 @@ mod tests {
     }
 
     /// In short: `3` an entry, `3-5` a step, `$3-5` commands, `Worked 3-5 9s`.
-    fn drawn(entries: &[Entry], busy: bool, opened: &Opened) -> Vec<String> {
+    fn drawn(entries: &[Entry], since: Option<Millis>, opened: &Opened) -> Vec<String> {
         let short = |row: &Row| {
             let range = row.range();
             let range = format!("{}-{}", range.start, range.end);
@@ -583,15 +615,15 @@ mod tests {
                 },
             }
         };
-        rows(entries, busy, opened).iter().map(short).collect()
+        rows(entries, since, opened).iter().map(short).collect()
     }
 
     fn at_work(entries: &[Entry]) -> Vec<String> {
-        drawn(entries, true, &Opened::new())
+        drawn(entries, Some(0), &Opened::new())
     }
 
     fn done(entries: &[Entry]) -> Vec<String> {
-        drawn(entries, false, &Opened::new())
+        drawn(entries, None, &Opened::new())
     }
 
     #[test]
@@ -619,9 +651,9 @@ mod tests {
             tool(4, "execute", "ls", ""),
         ];
         assert_eq!(at_work(&log), ["$0-2", "2-3", "3-4"]);
-        let all = rows(&log, true, &Opened::new());
+        let all = rows(&log, Some(0), &Opened::new());
         let opened = Opened::from([(all[0].key(&log[0]), true)]);
-        let open = drawn(&log, true, &opened);
+        let open = drawn(&log, Some(0), &opened);
         assert_eq!(open, ["$0-2", ".0-1", ".1-2", "2-3", "3-4"]);
         let Event::Tool(second) = &mut log[1].event else {
             unreachable!()
@@ -650,9 +682,9 @@ mod tests {
         assert_eq!(done(&log), ["0", "Worked 1-5", "3", "5"]);
         log.push(ended(7, 2));
         assert_eq!(at_work(&log), ["0", "Worked 1-5 5s", "3", "5"]);
-        let all = rows(&log, false, &Opened::new());
+        let all = rows(&log, None, &Opened::new());
         let opened = Opened::from([(all[1].key(&log[1]), true)]);
-        let open = drawn(&log, false, &opened);
+        let open = drawn(&log, None, &opened);
         assert_eq!(open, ["0", "Worked 1-5 5s", "1", "2-3", "3", "4-5", "5"]);
         // The next turn may begin by itself, with the results of a task.
         log.push(tool(9, "read", "Read a.rs", ""));
@@ -677,6 +709,41 @@ mod tests {
         // Here the first turn never said when it ended.
         let log = [asked(1), read(2), asked(50), read(51), ended(52, 50)];
         assert_eq!(done(&log), ["0", "Worked 1-2", "2", "Worked 3-4 2s"]);
+    }
+
+    #[test]
+    fn a_message_does_not_end_the_work_under_way() {
+        let read = |seq| tool(seq, "read", "Read a.rs", "");
+        // The first turn never said when it ended, but the second began later.
+        let mut log = vec![asked(1), read(2), asked(3), read(4), asked(5)];
+        let at_work = |log: &[Entry]| drawn(log, Some(3000), &Opened::new());
+        assert_eq!(at_work(&log), ["0", "Worked 1-2", "2", "3-4", "4"]);
+        log.push(read(6));
+        assert_eq!(at_work(&log), ["0", "Worked 1-2", "2", "3-4", "4", "5-6"]);
+        log.push(ended(7, 3));
+        let rows = done(&log);
+        assert_eq!(rows[3..], ["Worked 3-4 2s", "4", "Worked 5-6 2s"]);
+    }
+
+    #[test]
+    fn tests_stand_alone_even_when_they_cannot_be_counted() {
+        for command in [
+            "node --test",
+            "npm run test:unit",
+            "npx jest",
+            "go test ./...",
+        ] {
+            let log = [
+                tool(1, "execute", command, "ok"),
+                tool(2, "execute", "git status", ""),
+            ];
+            assert_eq!(at_work(&log), ["0-1", "1-2"], "{command}");
+        }
+        let log = [
+            tool(1, "execute", "cat tests/latest.rs", ""),
+            tool(2, "execute", "git status", ""),
+        ];
+        assert_eq!(at_work(&log), ["$0-2"]);
     }
 
     #[test]
@@ -745,6 +812,8 @@ mod tests {
         );
         let jest = "Test Suites: 1 failed, 2 passed, 3 total\nTests: 4 failed, 20 passed, 24 total";
         assert_eq!(test_counts("npx jest", jest), Some((20, 4)));
+        let tap = "ok 1 - adds\n1..1\n# tests 1\n# pass 1\n# fail 0\n# skipped 0";
+        assert_eq!(test_counts("node --test", tap), Some((1, 0)));
         assert_eq!(test_counts("cat notes.md", "3 passed"), None);
         assert_eq!(test_counts("cargo test", "error: could not compile"), None);
     }
