@@ -2,7 +2,7 @@
 
 use crate::ui::theme::*;
 use gpui_kit::*;
-use saihai_core::model::AttentionBody;
+use saihai_core::model::{AttentionBody, ItemKind, Notification};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,13 +12,17 @@ pub enum Mark {
     Plan,
     Failed,
     Report,
+    Pull,
+    Issue,
+    /// Anything else on GitHub.
+    Notice,
     Filter,
     /// The same, while something is filtered out.
     Filtering,
 }
 
 impl Mark {
-    const COUNT: usize = 7;
+    const COUNT: usize = 10;
 
     pub fn of(body: &AttentionBody) -> Self {
         match body {
@@ -26,6 +30,14 @@ impl Mark {
             AttentionBody::Question { .. } => Mark::Question,
             AttentionBody::Plan { .. } => Mark::Plan,
             AttentionBody::CiFailed { .. } => Mark::Failed,
+        }
+    }
+
+    pub fn about(notification: &Notification) -> Self {
+        match notification.kind() {
+            Some(ItemKind::PullRequest) => Mark::Pull,
+            Some(ItemKind::Issue) => Mark::Issue,
+            None => Mark::Notice,
         }
     }
 
@@ -53,6 +65,21 @@ impl Mark {
                 18,
                 GREEN,
                 "M9 2.5a6.5 6.5 0 1 0 0 13a6.5 6.5 0 0 0 0-13M6 9.2l2.1 2.1 4-4.4",
+            ),
+            Mark::Pull => (
+                18,
+                BLUE,
+                "M4.5 6.5v5M4.5 6.5a2 2 0 1 0 0-4a2 2 0 0 0 0 4M4.5 15.5a2 2 0 1 0 0-4a2 2 0 0 0 0 4M13.5 11.5a2 2 0 1 0 0 4a2 2 0 0 0 0-4M13.5 11.5V7a2.5 2.5 0 0 0-2.5-2.5H8.5M10.5 2.2L8.3 4.5l2.2 2.3",
+            ),
+            Mark::Issue => (
+                18,
+                GREEN,
+                "M9 2.5a6.5 6.5 0 1 0 0 13a6.5 6.5 0 0 0 0-13M9 8.2a.8.8 0 1 0 0 1.6a.8.8 0 0 0 0-1.6",
+            ),
+            Mark::Notice => (
+                18,
+                TEXT_SUB,
+                "M9 2.5a4.3 4.3 0 0 0-4.3 4.3c0 4-1.7 5.2-1.7 5.2h12s-1.7-1.2-1.7-5.2A4.3 4.3 0 0 0 9 2.5M7.6 14.8a1.6 1.6 0 0 0 2.8 0",
             ),
             Mark::Filter => (16, TEXT_SUB, FILTER),
             Mark::Filtering => (16, ACCENT, FILTER),

@@ -3,25 +3,29 @@
 use super::{Access, AgentEvent, AgentHandle, LaunchSpec, Launcher, PermissionRequest, install};
 use crate::git;
 use crate::mcp::SERVER_NAME;
-use crate::model::{AgentKind, FileDiff, ToolState, ToolUse};
+use crate::model::{
+    AgentKind, AgentOptions, Efforts, FileDiff, Offer, Permissions, SlashCommand, ToolState,
+    ToolUse,
+};
 use crate::shell;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, HttpHeader, InitializeRequest, LoadSessionRequest, McpServer,
-    McpServerHttp, NewSessionRequest, PermissionOptionKind, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigOptionCategory,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest,
-    StopReason, SystemPrompt, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate,
-    ToolKind,
+    AvailableCommand, AvailableCommandInput, CancelNotification, ContentBlock, HttpHeader,
+    InitializeRequest, LoadSessionRequest, McpServer, McpServerHttp, NewSessionRequest,
+    NewSessionResponse, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
+    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOptions, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionModeRequest, StopReason, SystemPrompt, TextContent, ToolCallContent, ToolCallStatus,
+    ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -30,6 +34,10 @@ use tokio::sync::oneshot;
 
 /// The adapter itself is fetched before this clock starts.
 const START_LIMIT: Duration = Duration::from_secs(90);
+const COMMANDS_LIMIT: Duration = Duration::from_secs(45);
+
+/// What comes after a change of model waits for it no longer than this.
+const CHOOSE_LIMIT: Duration = Duration::from_secs(15);
 
 pub struct AcpLauncher {
     home: PathBuf,
@@ -40,10 +48,27 @@ impl AcpLauncher {
     pub fn new(home: PathBuf) -> Self {
         Self { home }
     }
+
+    async fn config(&self, kind: AgentKind, env: Vec<(String, String)>) -> Result<AcpAgentConfig> {
+        let adapter = install::adapter(kind, &self.home).await?;
+        let config = AcpAgentConfig::new(adapter.program)
+            .args(adapter.args)
+            .env("PATH", shell::path())
+            .envs(adapter.env)
+            .envs(env);
+        Ok(match kind {
+            AgentKind::Claude => config,
+            AgentKind::Codex => config.env("NO_BROWSER", "1"),
+        })
+    }
 }
 
 enum Command {
     Prompt(String),
+    Choose {
+        model: Option<String>,
+        effort: Option<String>,
+    },
     Cancel,
 }
 
@@ -119,6 +144,10 @@ impl AgentHandle for Handle {
         };
         let _ = responder.respond(RequestPermissionResponse::new(outcome));
     }
+
+    fn choose(&self, model: Option<String>, effort: Option<String>) {
+        let _ = self.commands.send(Command::Choose { model, effort });
+    }
 }
 
 fn cancel_pending(pending: &Pending) {
@@ -136,16 +165,9 @@ impl Launcher for AcpLauncher {
         spec: LaunchSpec,
         events: UnboundedSender<AgentEvent>,
     ) -> Result<Arc<dyn AgentHandle>> {
-        let adapter = install::adapter(spec.kind, &self.home).await?;
-        let mut config = AcpAgentConfig::new(adapter.program)
-            .args(adapter.args)
-            .env("PATH", shell::path())
-            .envs(adapter.env)
-            .envs(spec.env.clone());
+        let mut config = self.config(spec.kind, spec.env.clone()).await?;
         if spec.kind == AgentKind::Codex {
-            config = config
-                .env("NO_BROWSER", "1")
-                .env("INITIAL_AGENT_MODE", mode(&spec));
+            config = config.env("INITIAL_AGENT_MODE", mode(&spec));
         }
 
         let pending: Pending = Arc::default();
@@ -167,6 +189,218 @@ impl Launcher for AcpLauncher {
             commands,
             pending,
         }))
+    }
+
+    async fn options(&self, kind: AgentKind, model: Option<String>) -> Result<AgentOptions> {
+        let config = self.config(kind, vec![]).await?;
+        let cwd = self.home.clone();
+        let asked = Client.v1().name("saihai").connect_with(
+            AcpAgent::new(config),
+            async move |cx: ConnectionTo<Agent>| Ok(ask_options(&cx, cwd, model).await),
+        );
+        tokio::time::timeout(START_LIMIT, asked)
+            .await
+            .context("the agent did not answer in time")?
+            .map_err(|e| anyhow!("the agent did not say which models it has: {e}"))?
+    }
+
+    async fn commands(&self, kind: AgentKind, cwd: &Path) -> Result<Vec<SlashCommand>> {
+        let config = self.config(kind, vec![]).await?;
+        let (sender, mut said) = unbounded_channel();
+        let cwd = cwd.to_path_buf();
+        let asked = Client
+            .v1()
+            .name("saihai")
+            .on_receive_notification(
+                async move |notice: SessionNotification, _cx| {
+                    if let SessionUpdate::AvailableCommandsUpdate(update) = notice.update {
+                        let _ = sender.send(commands_of(kind, update.available_commands));
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(
+                AcpAgent::new(config),
+                async move |cx: ConnectionTo<Agent>| {
+                    let session = open_to_look(&cx, cwd).await;
+                    Ok(match session {
+                        // Said right after the conversation was opened.
+                        Ok(_) => said.recv().await.context("the agent named no commands"),
+                        Err(error) => Err(error),
+                    })
+                },
+            );
+        tokio::time::timeout(COMMANDS_LIMIT, asked)
+            .await
+            .context("the agent did not answer in time")?
+            .map_err(|e| anyhow!("the agent did not say which commands it has: {e}"))?
+    }
+}
+
+/// The commands of Claude Code itself. All others it names are skills.
+const CLAUDE_COMMANDS: &[&str] = &[
+    "advisor",
+    "autocompact",
+    "code-review",
+    "compact",
+    "config",
+    "context",
+    "debug",
+    "goal",
+    "import",
+    "init",
+    "insights",
+    "list-agents",
+    "loop",
+    "mcp",
+    "output-style",
+    "plugin",
+    "recap",
+    "reload-skills",
+    "remote-control",
+    "schedule",
+    "security-review",
+    "skill-doctor",
+    "team-onboarding",
+    "ultrareview",
+    "usage",
+    "usage-credits",
+];
+
+/// Not offered: the app has its own way for these, or, like signing out, they
+/// reach further than this conversation.
+const LEFT_OUT: &[&str] = &["model", "effort", "plan", "rename", "logout"];
+
+/// The agent's own commands first, then skills, each in the agent's order.
+fn commands_of(kind: AgentKind, available: Vec<AvailableCommand>) -> Vec<SlashCommand> {
+    let mut commands: Vec<SlashCommand> = available
+        .into_iter()
+        .filter(|command| !LEFT_OUT.contains(&command.name.as_str()))
+        .map(|command| {
+            let skill = match kind {
+                AgentKind::Claude => !CLAUDE_COMMANDS.contains(&command.name.as_str()),
+                AgentKind::Codex => command.name.starts_with('$'),
+            };
+            let name = match command.name.starts_with('$') {
+                true => command.name,
+                false => format!("/{}", command.name),
+            };
+            let hint = match command.input {
+                Some(AvailableCommandInput::Unstructured(input)) => input.hint,
+                _ => String::new(),
+            };
+            let words: Vec<&str> = command.description.split_whitespace().collect();
+            SlashCommand {
+                name,
+                description: clip(&words.join(" "), 240).replace('\n', ""),
+                hint,
+                skill,
+            }
+        })
+        .collect();
+    commands.sort_by_key(|command| command.skill);
+    commands
+}
+
+/// Opens a conversation that nobody will continue, to see what it offers.
+async fn ask_options(
+    cx: &ConnectionTo<Agent>,
+    cwd: PathBuf,
+    model: Option<String>,
+) -> Result<AgentOptions> {
+    let session = open_to_look(cx, cwd).await?;
+    let mut options = session.config_options.unwrap_or_default();
+    let (models, usual) = offers(&options, &SessionConfigOptionCategory::Model);
+    if model.is_some() {
+        let id = session.session_id.to_string();
+        choose(cx, &id, &mut options, model.clone(), None).await;
+    }
+    let asked = model.unwrap_or_else(|| usual.clone());
+    let (offers, effort) = offers(&options, &SessionConfigOptionCategory::ThoughtLevel);
+    let efforts = Efforts {
+        offers,
+        usual: effort,
+    };
+    Ok(AgentOptions {
+        models,
+        usual,
+        efforts: HashMap::from([(asked, efforts)]),
+    })
+}
+
+async fn open_to_look(cx: &ConnectionTo<Agent>, cwd: PathBuf) -> Result<NewSessionResponse> {
+    cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+        .block_task()
+        .await
+        .map_err(|e| anyhow!("the agent did not answer: {e}"))?;
+    cx.send_request(NewSessionRequest::new(cwd))
+        .block_task()
+        .await
+        .map_err(|e| anyhow!("the agent could not start a session: {e}"))
+}
+
+/// The values of one option, and the one in use.
+fn offers(
+    options: &[SessionConfigOption],
+    category: &SessionConfigOptionCategory,
+) -> (Vec<Offer>, String) {
+    let option = options
+        .iter()
+        .find(|o| o.category.as_ref() == Some(category));
+    let Some(SessionConfigKind::Select(select)) = option.map(|o| &o.kind) else {
+        return Default::default();
+    };
+    let values = match &select.options {
+        SessionConfigSelectOptions::Ungrouped(values) => values.iter().collect(),
+        SessionConfigSelectOptions::Grouped(groups) => {
+            groups.iter().flat_map(|group| &group.options).collect()
+        }
+        _ => vec![],
+    };
+    let offers = values
+        .into_iter()
+        // Codex hands work out by itself at this level. Only the app does that.
+        .filter(|value| value.value.to_string() != "ultra")
+        .map(|value| Offer {
+            value: value.value.to_string(),
+            name: value.name.clone(),
+            description: value.description.clone().unwrap_or_default(),
+        })
+        .collect();
+    (offers, select.current_value.to_string())
+}
+
+/// Sets the model first: the efforts on offer depend on it.
+async fn choose(
+    cx: &ConnectionTo<Agent>,
+    session_id: &str,
+    options: &mut Vec<SessionConfigOption>,
+    model: Option<String>,
+    effort: Option<String>,
+) {
+    for (category, wanted) in [
+        (SessionConfigOptionCategory::Model, model),
+        (SessionConfigOptionCategory::ThoughtLevel, effort),
+    ] {
+        let Some(wanted) = wanted else { continue };
+        let Some(option) = options
+            .iter()
+            .find(|o| o.category.as_ref() == Some(&category))
+        else {
+            continue;
+        };
+        let request = SetSessionConfigOptionRequest::new(
+            session_id.to_string(),
+            option.id.clone(),
+            wanted.as_str(),
+        );
+        let answer = cx.send_request(request).block_task();
+        match tokio::time::timeout(CHOOSE_LIMIT, answer).await {
+            Ok(Ok(answer)) => *options = answer.config_options,
+            Ok(Err(error)) => tracing::warn!(%error, wanted, "the agent keeps what it had"),
+            Err(_) => tracing::warn!(wanted, "the agent did not confirm a choice in time"),
+        }
     }
 }
 
@@ -196,8 +430,13 @@ async fn run(
                     tools.clone(),
                     cwd.clone(),
                 );
+                let kind = spec.kind;
                 async move |notice: SessionNotification, _cx| {
-                    if listening.load(Ordering::Relaxed)
+                    // Said while the conversation is still being opened.
+                    if let SessionUpdate::AvailableCommandsUpdate(update) = notice.update {
+                        let commands = commands_of(kind, update.available_commands);
+                        let _ = events.send(AgentEvent::Commands(commands));
+                    } else if listening.load(Ordering::Relaxed)
                         && let Some(event) = translate(notice.update, &tools, &cwd)
                     {
                         let _ = events.send(event);
@@ -265,6 +504,7 @@ async fn converse(
     let Opened {
         session_id,
         mut preface,
+        mut options,
         ..
     } = session;
     while let Some(command) = inbox.recv().await {
@@ -298,6 +538,9 @@ async fn converse(
                     let _ = events.send(event);
                 });
             }
+            Command::Choose { model, effort } => {
+                choose(&cx, &session_id, &mut options, model, effort).await;
+            }
             Command::Cancel => {
                 let _ = cx.send_notification(CancelNotification::new(session_id.clone()));
             }
@@ -306,6 +549,21 @@ async fn converse(
 }
 
 fn mode(spec: &LaunchSpec) -> &'static str {
+    use Permissions::{Ask, Auto, Bypass};
+    match (spec.kind, spec.access, spec.permissions) {
+        (_, Access::Look, _) | (_, _, Ask) => careful_mode(spec),
+        // The tools that change files are taken away in "meta".
+        (AgentKind::Claude, _, Auto) => "auto",
+        (AgentKind::Claude, _, Bypass) => "bypassPermissions",
+        // Any freer mode of Codex would let research change files.
+        (AgentKind::Codex, Access::Research, _) => careful_mode(spec),
+        (AgentKind::Codex, Access::Write, Auto) => "agent",
+        (AgentKind::Codex, Access::Write, Bypass) => "agent-full-access",
+    }
+}
+
+/// The mode in which a person is asked, which every agent has.
+fn careful_mode(spec: &LaunchSpec) -> &'static str {
     match (spec.kind, spec.access) {
         // In "default" Claude Code asks before doing anything but reading.
         (AgentKind::Claude, Access::Write) => "acceptEdits",
@@ -342,7 +600,7 @@ fn meta(spec: &LaunchSpec) -> serde_json::Map<String, Value> {
     let options = json!({
         "disallowedTools": disallowed,
         "allowedTools": [format!("mcp__{SERVER_NAME}")],
-        "allowDangerouslySkipPermissions": false,
+        "allowDangerouslySkipPermissions": mode(spec) == "bypassPermissions",
     });
     let Value::Object(map) = json!({ "claudeCode": { "options": options } }) else {
         unreachable!("an object literal is an object");
@@ -355,6 +613,7 @@ struct Opened {
     resumed: bool,
     /// To be put in front of the first prompt.
     preface: Option<String>,
+    options: Vec<SessionConfigOption>,
 }
 
 async fn open(cx: &ConnectionTo<Agent>, spec: &LaunchSpec) -> Result<Opened> {
@@ -424,33 +683,38 @@ async fn open(cx: &ConnectionTo<Agent>, spec: &LaunchSpec) -> Result<Opened> {
 
     // Never left at whatever the person's own default is: that may be a mode
     // that approves everything.
-    cx.send_request(SetSessionModeRequest::new(session_id.clone(), mode(spec)))
-        .block_task()
-        .await
-        .map_err(|e| anyhow!("could not set the agent's permissions: {e}"))?;
-
-    if let Some(model) = &spec.model {
-        let option = options
-            .iter()
-            .flatten()
-            .find(|o| o.category == Some(SessionConfigOptionCategory::Model));
-        if let Some(option) = option {
-            let request = SetSessionConfigOptionRequest::new(
-                session_id.clone(),
-                option.id.clone(),
-                model.as_str(),
-            );
-            if let Err(error) = cx.send_request(request).block_task().await {
-                tracing::warn!(%error, model, "keeping the agent's default model");
-            }
+    let set = |mode: &'static str| {
+        cx.send_request(SetSessionModeRequest::new(session_id.clone(), mode))
+            .block_task()
+    };
+    let (wanted, careful) = (mode(spec), careful_mode(spec));
+    if let Err(error) = set(wanted).await {
+        // The account, its settings or the model may not have the freer modes.
+        if wanted == careful {
+            bail!("could not set the agent's permissions: {error}");
         }
+        tracing::warn!(%error, wanted, "asking a person for permissions instead");
+        set(careful)
+            .await
+            .map_err(|e| anyhow!("could not set the agent's permissions: {e}"))?;
     }
+
+    let mut options = options.unwrap_or_default();
+    choose(
+        cx,
+        &session_id,
+        &mut options,
+        spec.model.clone(),
+        spec.effort.clone(),
+    )
+    .await;
     // An agent without a system prompt reads them with its first message.
     let preface = (!takes_instructions && !resumed).then(|| spec.instructions.clone());
     Ok(Opened {
         session_id,
         resumed,
         preface,
+        options,
     })
 }
 
@@ -725,6 +989,69 @@ impl FileDiff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_come_before_skills() {
+        let command = |name: &str| AvailableCommand::new(name, "Two\nlines");
+        let names = |kind, names: &[&str]| {
+            let commands = commands_of(kind, names.iter().map(|name| command(name)).collect());
+            let named = commands.into_iter().map(|c| (c.name, c.skill));
+            named.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(AgentKind::Claude, &["pdf", "compact", "model"]),
+            [("/compact".to_string(), false), ("/pdf".to_string(), true)]
+        );
+        // Signing out reaches further than one conversation.
+        assert_eq!(
+            names(AgentKind::Codex, &["$pdf", "logout", "compact"]),
+            [("/compact".to_string(), false), ("$pdf".to_string(), true)]
+        );
+        let described = commands_of(AgentKind::Claude, vec![command("pdf")]);
+        assert_eq!(described[0].description, "Two lines");
+    }
+
+    #[test]
+    fn agents_are_as_free_as_their_channel_says() {
+        use Access::*;
+        use AgentKind::*;
+        use Permissions::*;
+        for (kind, access, permissions, expected) in [
+            (Claude, Write, Auto, "auto"),
+            (Claude, Write, Bypass, "bypassPermissions"),
+            (Claude, Write, Ask, "acceptEdits"),
+            (Claude, Research, Auto, "auto"),
+            (Claude, Research, Bypass, "bypassPermissions"),
+            (Claude, Research, Ask, "default"),
+            (Codex, Write, Auto, "agent"),
+            (Codex, Write, Bypass, "agent-full-access"),
+            (Codex, Write, Ask, "workspace-write"),
+            // Research must not change files, and the main agent only looks.
+            (Codex, Research, Bypass, "read-only"),
+            (Claude, Look, Bypass, "default"),
+            (Codex, Look, Bypass, "read-only"),
+        ] {
+            let spec = LaunchSpec {
+                kind,
+                access,
+                permissions,
+                cwd: PathBuf::new(),
+                model: None,
+                effort: None,
+                instructions: String::new(),
+                resume: None,
+                mcp_url: String::new(),
+                mcp_token: String::new(),
+                env: vec![],
+            };
+            assert_eq!(mode(&spec), expected, "{kind:?} {access:?} {permissions:?}");
+            if kind == Claude {
+                let meta = Value::Object(meta(&spec));
+                let skips = &meta["claudeCode"]["options"]["allowDangerouslySkipPermissions"];
+                assert_eq!(skips, &json!(expected == "bypassPermissions"));
+            }
+        }
+    }
 
     #[test]
     fn unwraps_shell_commands() {

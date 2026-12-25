@@ -1,7 +1,8 @@
 //! The conversation with a channel's main agent: instructions, plans and
 //! reports. What the coding agents do in detail stays on their own screens.
 
-use super::composer::Composer;
+use super::composer::{Composer, chip_words};
+use super::github::open_issue;
 use crate::state::*;
 use crate::ui::glyph::*;
 use crate::ui::log::{Log, Source};
@@ -13,6 +14,9 @@ use gpui_kit::*;
 use saihai_core::model::{Task, *};
 
 const COLUMN: f32 = 780.;
+/// Lines of the panel before the rest is left out.
+const SUBAGENTS: usize = 8;
+const LINKS: usize = 10;
 
 pub struct ChannelScreen {
     id: String,
@@ -23,6 +27,8 @@ pub struct ChannelScreen {
     list: ListState,
     /// The report draft being turned into an issue.
     filing: Option<(String, usize)>,
+    /// The panel lists every issue and pull request.
+    all_links: bool,
 }
 
 /// Whether an entry belongs in the conversation. Tool use and the app's own
@@ -48,6 +54,7 @@ impl ChannelScreen {
             entries: vec![],
             list,
             filing: None,
+            all_links: false,
         }
     }
 
@@ -431,22 +438,28 @@ impl ChannelScreen {
             .into_any_element()
     }
 
-    fn details(&self, channel: &Channel, now: &Snapshot) -> Stateful<Div> {
-        let waiting: Vec<&Attention> = now
-            .attention
-            .iter()
-            .filter(|i| i.channel_id == channel.id)
-            .collect();
-        let section =
-            |heading: &'static str| div().flex().flex_col().gap(px(10.)).child(caption(heading));
-        let settings = channel.id.clone();
-        let session = now.main_session(&channel.id);
-        let used: u64 = now
-            .sessions
-            .iter()
-            .filter(|s| s.channel_id == channel.id)
-            .map(|s| s.tokens_used)
-            .sum();
+    /// Who works in this channel, and on what.
+    fn details(&self, channel: &Channel, now: &Snapshot, cx: &mut Context<Self>) -> Stateful<Div> {
+        let tasks = launched(now, &channel.id);
+        let items = linked(now, channel, &self.entries);
+        let quiet = |text: &'static str| {
+            let text = div().px(px(8.)).child(text);
+            text.text_size(px(12.)).text_color(TEXT_MUTED)
+        };
+        let more = |id: &'static str, text: String| {
+            row(id, false)
+                .aria_label(text.clone())
+                .h(px(28.))
+                .px(px(8.))
+                .text_size(px(12.))
+                .text_color(TEXT_MUTED)
+                .child(text)
+        };
+        let section = |heading: &'static str| {
+            let heading = caption(heading).px(px(8.)).pb(px(6.));
+            div().flex().flex_col().gap(px(1.)).child(heading)
+        };
+        let shown = if self.all_links { items.len() } else { LINKS };
         div()
             .id("details")
             .w(px(280.))
@@ -455,101 +468,228 @@ impl ChannelScreen {
             .overflow_y_scroll()
             .border_l_1()
             .border_color(LINE)
-            .px(px(20.))
+            .px(px(12.))
             .py(px(18.))
             .flex()
             .flex_col()
-            .gap(px(26.))
-            .when_some(
-                waiting.first().map(|item| item.id.clone()),
-                |aside, first| {
-                    aside.child(
-                        section("Waiting for you").child(
-                            row("waiting", false)
-                                .aria_label("Open the inbox")
-                                .justify_between()
-                                .gap(px(8.))
-                                .px(px(12.))
-                                .py(px(10.))
-                                .border_1()
-                                .border_color(LINE_CARD)
-                                .rounded(px(8.))
-                                .bg(RAISED)
-                                .child(div().flex_1().min_w_0().child(kinds(&waiting)))
-                                .child(div().flex_none().text_color(ACCENT).child("Open"))
-                                .on_click(move |_, _, cx| State::go_to_item(first.clone(), cx)),
-                        ),
-                    )
-                },
-            )
+            .gap(px(24.))
             .child(
-                section("Repository")
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div().min_w_0().truncate().child(
-                                    channel
-                                        .repo_slug
-                                        .clone()
-                                        .unwrap_or_else(|| channel.name.clone()),
-                                ),
-                            )
-                            .child(
-                                mono(channel.base_branch.clone())
-                                    .flex_none()
-                                    .text_color(TEXT_MUTED),
-                            ),
-                    )
-                    .when(channel.repo_slug.is_none(), |section| {
-                        section.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(TEXT_MUTED)
-                                .child("Not on GitHub. Finished work is merged on this Mac."),
-                        )
+                section("Subagents")
+                    .when(tasks.is_empty(), |section| {
+                        section.child(quiet("None started yet"))
+                    })
+                    .children(tasks.iter().take(SUBAGENTS).map(|task| subagent(task, now)))
+                    .when(tasks.len() > SUBAGENTS, |section| {
+                        let all = more("all-agents", format!("Show all {}", tasks.len()));
+                        section.child(all.on_click(|_, _, cx| State::go(Route::Agents, cx)))
                     }),
             )
             .child(
-                section("Channel settings")
-                    .child(fact(
-                        "Agents at once",
-                        format!("Up to {}", channel.max_agents),
-                    ))
-                    .child(fact("Plan approval", channel.plan_approval.label()))
-                    .child(fact("Coding agent", agent(channel.task_agent)))
-                    .child(fact("Merging", "Only you"))
-                    .child(
-                        div()
-                            .flex()
-                            .child(secondary("settings", "Change").h(px(30.)).on_click(
-                                move |_, _, cx| {
-                                    State::show(
-                                        Some(Overlay::ChannelSettings {
-                                            channel: settings.clone(),
-                                        }),
-                                        cx,
-                                    )
-                                },
-                            )),
-                    ),
-            )
-            .when(used > 0, |aside| {
-                aside.child(
-                    section("Usage")
-                        .when_some(
-                            session.filter(|s| s.context_size > 0),
-                            |section, session| {
-                                let share = session.tokens_used * 100 / session.context_size;
-                                section.child(fact("Main agent's context", format!("{share}%")))
+                section("Pull requests and issues")
+                    .when(items.is_empty(), |section| {
+                        section.child(quiet("Type # in a message to attach one"))
+                    })
+                    .children(items.iter().take(shown).map(link))
+                    .when(items.len() > LINKS, |section| {
+                        let text = match self.all_links {
+                            true => "Show fewer".to_string(),
+                            false => format!("Show all {}", items.len()),
+                        };
+                        section.child(more("all-links", text).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.all_links = !this.all_links;
+                                cx.notify();
                             },
-                        )
-                        .child(fact("Tokens in all contexts", tokens(used))),
-                )
-            })
+                        )))
+                    }),
+            )
+            .child(section("Main agent").child(self.main_agent(channel, now, cx)))
     }
+
+    /// The agent this conversation is with. Pressing it offers other models.
+    fn main_agent(
+        &self,
+        channel: &Channel,
+        now: &Snapshot,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (model, effort) = chip_words(channel, now.options.get(&channel.main_agent));
+        let session = now.main_session(&channel.id);
+        // Another agent starts with an empty context of its own.
+        let used = session
+            .filter(|session| session.agent == channel.main_agent && session.context_size > 0);
+        let used = used.map(|session| session.tokens_used * 100 / session.context_size);
+        let mut about = vec![model];
+        about.extend(effort);
+        about.extend(used.map(|share| format!("{share}% context")));
+        let busy = self.log.read(cx).live(now).busy;
+        let name = channel.main_agent.label();
+        two_lines(
+            "main-agent".into(),
+            agent_logo(channel.main_agent, 15.).into_any_element(),
+            name.into(),
+            div().truncate().child(about.join(" · ")),
+            Some(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(if busy { ACCENT } else { TEXT_MUTED })
+                    .child(if busy { "Working" } else { "Idle" }),
+            ),
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.composer
+                .update(cx, |composer, cx| composer.open_models(true, window, cx));
+        }))
+    }
+}
+
+/// An issue or pull request that has to do with a channel.
+#[derive(Clone, Debug, PartialEq)]
+struct Linked {
+    repo: String,
+    number: u64,
+    kind: ItemKind,
+    state: ItemState,
+    title: String,
+    updated_at: Millis,
+}
+
+/// What a channel's tasks came from and led to, and what was attached to its
+/// messages. The open ones first.
+fn linked(now: &Snapshot, channel: &Channel, entries: &[Entry]) -> Vec<Linked> {
+    let mut found: Vec<Linked> = vec![];
+    let mut add = |item: Linked| {
+        let same = |one: &Linked| one.number == item.number && one.repo == item.repo;
+        if !found.iter().any(same) {
+            found.push(item);
+        }
+    };
+    let known = |repo: &str, number: u64| {
+        now.item(repo, number).map(|item| Linked {
+            repo: item.repo.clone(),
+            number: item.number,
+            kind: item.kind,
+            state: item.state,
+            title: item.title.clone(),
+            updated_at: item.updated_at,
+        })
+    };
+    for task in now.tasks.iter().filter(|t| t.channel_id == channel.id) {
+        if let (Some(repo), Some(number)) = (&channel.repo_slug, task.pr_number) {
+            // GitHub may not have been read since the agent opened it.
+            add(known(repo, number).unwrap_or_else(|| Linked {
+                repo: repo.clone(),
+                number,
+                kind: ItemKind::PullRequest,
+                state: ItemState::Open,
+                title: task.title.clone(),
+                updated_at: task.finished_at.unwrap_or(task.created_at),
+            }));
+        }
+        let links = now.links.iter().filter(|link| link.task_id == task.id);
+        links
+            .filter_map(|link| known(&link.repo, link.number))
+            .for_each(&mut add);
+    }
+    for entry in entries {
+        if let Event::Human { refs, .. } = &entry.event {
+            for item in refs {
+                add(known(&item.repo, item.number).unwrap_or_else(|| Linked {
+                    repo: item.repo.clone(),
+                    number: item.number,
+                    kind: item.kind,
+                    state: item.state,
+                    title: item.title.clone(),
+                    updated_at: item.updated_at,
+                }));
+            }
+        }
+    }
+    found.sort_by_key(|item| (item.state != ItemState::Open, -item.updated_at));
+    found
+}
+
+/// A line of the panel with a second, quieter one below it.
+fn two_lines(
+    id: SharedString,
+    mark: AnyElement,
+    name: SharedString,
+    about: Div,
+    state: Option<Div>,
+) -> Stateful<Div> {
+    row(id, false)
+        .aria_label(name.clone())
+        .items_start()
+        .gap(px(9.))
+        .px(px(8.))
+        .py(px(6.))
+        .child(div().flex_none().pt(px(2.)).child(mark))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(div().flex_1().min_w_0().truncate().child(name))
+                        .children(state),
+                )
+                .child(div().text_size(px(12.)).text_color(TEXT_MUTED).child(about)),
+        )
+}
+
+fn subagent(task: &Task, now: &Snapshot) -> Stateful<Div> {
+    let look = task_look(now, task);
+    let id = task.id.clone();
+    two_lines(
+        SharedString::from(format!("subagent-{id}")),
+        look.glyph.draw(look.color).into_any_element(),
+        task.title.clone().into(),
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .child(agent_logo(task.agent, 11.))
+            .child(task.agent.label())
+            .child("·")
+            .child(div().text_color(look.color).child(look.label)),
+        None,
+    )
+    .on_click(move |_, _, cx| State::go(Route::Thread(id.clone()), cx))
+}
+
+fn link(item: &Linked) -> Stateful<Div> {
+    let (glyph, color) = item_look(item.kind, item.state);
+    let (repo, number, kind) = (item.repo.clone(), item.number, item.kind);
+    row(SharedString::from(format!("link-{repo}-{number}")), false)
+        .aria_label(format!("#{number} {}", item.title))
+        .gap(px(9.))
+        .h(px(30.))
+        .px(px(8.))
+        .child(glyph.draw(color))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(item.title.clone()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(TEXT_MUTED)
+                .child(format!("#{number}")),
+        )
+        .on_click(move |_, _, cx| match kind {
+            ItemKind::Issue => open_issue((repo.clone(), number), cx),
+            ItemKind::PullRequest => {
+                let repo = repo.clone();
+                State::go(Route::Pull { repo, number }, cx)
+            }
+        })
 }
 
 fn words(id: impl Into<ElementId>, text: String) -> AnyElement {
@@ -558,31 +698,6 @@ fn words(id: impl Into<ElementId>, text: String) -> AnyElement {
         .line_height(relative(1.75))
         .child(markdown(id, text))
         .into_any_element()
-}
-
-fn tokens(count: u64) -> String {
-    match count {
-        0..1000 => count.to_string(),
-        1000..1_000_000 => format!("{}k", count / 1000),
-        _ => format!("{:.1}M", count as f64 / 1e6),
-    }
-}
-
-/// "1 permission, 2 questions".
-fn kinds(items: &[&Attention]) -> String {
-    [
-        ("permission", "permission"),
-        ("question", "question"),
-        ("plan", "plan"),
-        ("ci_failed", "failed check"),
-    ]
-    .into_iter()
-    .filter_map(|(kind, name)| {
-        let n = items.iter().filter(|item| item.body.kind() == kind).count();
-        (n > 0).then(|| count(n, name))
-    })
-    .collect::<Vec<_>>()
-    .join(", ")
 }
 
 /// A task's line on a report: its pull request, and what was tested. Both are
@@ -643,6 +758,7 @@ impl Render for ChannelScreen {
             && self.entries.is_empty()
             && !self.log.read(cx).live(&now).busy;
         let wide = window.viewport_size().width > px(1080.);
+        let details = wide && State::get(cx).details_open;
         panel()
             .child(
                 div()
@@ -662,19 +778,20 @@ impl Render for ChannelScreen {
                                     .text_color(TEXT_MUTED)
                                     .child(format!("Main agent, {}", channel.main_agent.label())),
                             )
-                            .when(!wide, |bar| {
+                            .child({
                                 let id = channel.id.clone();
-                                bar.child(icon_button("open-settings", Glyph::Settings, "Channel settings").on_click(
+                                icon_button("open-settings", Glyph::Settings, "Channel settings").on_click(
                                     move |_, _, cx| {
                                         State::show(Some(Overlay::ChannelSettings { channel: id.clone() }), cx)
                                     },
-                                ))
-                            }),
+                                )
+                            })
+                            .when(wide, |bar| bar.child(details_button(cx))),
                     )
                     .child(if fresh {
                         empty(
                             format!("What should happen in {}?", channel.name),
-                            "Write what you want. The main agent splits it into tasks, runs coding agents and reports back here. Type # to attach issues and pull requests.",
+                            "Write what you want. The main agent splits it into tasks, runs coding agents and reports back here. Type # to attach issues and pull requests, / for commands and skills.",
                         )
                         .into_any_element()
                     } else {
@@ -697,6 +814,50 @@ impl Render for ChannelScreen {
                         ),
                     ),
             )
-            .when(wide, |panel| panel.child(self.details(&channel, &now)))
+            .when(details, |panel| panel.child(self.details(&channel, &now, cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screens::github::arrange::tests::channel;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn what_a_channel_is_about_is_listed_once() {
+        let mut here = channel("app");
+        here.repo_slug = Some("me/app".into());
+        let attached = |number, state, updated_at| RefSnapshot {
+            repo: "me/app".into(),
+            number,
+            kind: ItemKind::Issue,
+            state,
+            title: format!("Issue {number}"),
+            body: String::new(),
+            labels: vec![],
+            updated_at,
+        };
+        let said = |refs| Entry {
+            seq: 0,
+            at: 0,
+            event: Event::Human {
+                text: String::new(),
+                refs,
+            },
+        };
+        let entries = [
+            said(vec![
+                attached(1, ItemState::Closed, 9),
+                attached(2, ItemState::Open, 1),
+            ]),
+            said(vec![
+                attached(2, ItemState::Open, 1),
+                attached(3, ItemState::Open, 5),
+            ]),
+        ];
+        let found = linked(&Snapshot::default(), &here, &entries);
+        let numbers: Vec<_> = found.iter().map(|item| item.number).collect();
+        assert_eq!(numbers, [3, 2, 1]);
     }
 }

@@ -109,8 +109,10 @@ async fn a_process_ends_with_its_handle() {
     let spec = LaunchSpec {
         kind: AgentKind::Claude,
         access: Access::Write,
+        permissions: Permissions::Auto,
         cwd: dir.path().into(),
         model: None,
+        effort: None,
         instructions: String::new(),
         resume: None,
         // Nobody listens there.
@@ -151,4 +153,88 @@ async fn a_process_ends_with_its_handle() {
         .await
         .unwrap();
     assert!(handle.resumed() && handle.agent_session_id() == session);
+}
+
+#[tokio::test]
+async fn an_agent_says_what_can_be_chosen() {
+    isolate();
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = AcpLauncher::new(dir.path().into());
+    let usual = launcher.options(AgentKind::Claude, None).await.unwrap();
+    let names: Vec<_> = usual.models.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["Default (recommended)", "Large", "Small"]);
+    assert_eq!(usual.usual, "default");
+    let efforts = &usual.efforts["default"];
+    assert_eq!(efforts.usual, "default");
+    // Handing work out is left to the app.
+    assert!(efforts.offers.iter().all(|e| e.value != "ultra"));
+
+    let small = launcher.options(AgentKind::Claude, Some("small".into()));
+    let small = small.await.unwrap();
+    assert_eq!(small.usual, "default");
+    assert!(small.efforts["small"].offers.is_empty());
+}
+
+#[tokio::test]
+async fn an_agent_without_the_auto_mode_asks_instead() {
+    isolate();
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = AcpLauncher::new(dir.path().into());
+    for (refused, expected) in [("nothing", "auto"), ("auto", "acceptEdits")] {
+        let spec = LaunchSpec {
+            kind: AgentKind::Claude,
+            access: Access::Write,
+            permissions: Permissions::Auto,
+            cwd: dir.path().into(),
+            model: None,
+            effort: None,
+            instructions: String::new(),
+            resume: None,
+            mcp_url: "http://127.0.0.1:1/mcp".into(),
+            mcp_token: String::new(),
+            env: vec![("SAIHAI_FAKE_REFUSES".into(), refused.into())],
+        };
+        let (sender, mut events) = unbounded_channel();
+        let handle = launcher.launch(spec, sender).await.unwrap();
+        handle.prompt("mode".into());
+        let mut said = String::new();
+        loop {
+            match events.recv().await.unwrap() {
+                AgentEvent::Text(text) => said.push_str(&text),
+                AgentEvent::TurnEnded { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(said.trim(), expected);
+    }
+}
+
+#[tokio::test]
+async fn an_agent_names_its_commands() {
+    let w = World::with_processes().await;
+    let launcher = AcpLauncher::new(w.dir.path().into());
+    let asked = launcher.commands(AgentKind::Claude, &w.repo).await.unwrap();
+    let names = |commands: &[SlashCommand]| {
+        let named = commands.iter().map(|c| (c.name.clone(), c.skill));
+        named.collect::<Vec<_>>()
+    };
+    let expected = [("/compact".to_string(), false), ("/tidy".to_string(), true)];
+    assert_eq!(names(&asked), expected);
+
+    // One that runs says so by itself.
+    w.send("こんにちは").await;
+    let state = w
+        .until("the commands", |s| {
+            s.commands(&w.channel.id, AgentKind::Claude).is_some()
+        })
+        .await;
+    let known = state.commands(&w.channel.id, AgentKind::Claude).unwrap();
+    assert_eq!(names(known), expected);
+    w.until("an answer", |s| s.live.values().all(|live| !live.busy))
+        .await;
+    w.send("/compact").await;
+    w.until("the notice", |_| {
+        has_text(&w.conversation(), "/compact finished.")
+    })
+    .await;
 }

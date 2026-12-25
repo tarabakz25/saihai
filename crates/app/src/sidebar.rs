@@ -1,13 +1,13 @@
 //! Where to go: what needs the person, the channels with their tasks, and
 //! GitHub.
 
+use crate::screens::review_requests;
 use crate::state::*;
 use crate::ui::glyph::*;
 use crate::ui::parts::*;
 use crate::ui::theme::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use saihai_core::model::{Task, *};
 
 /// Tasks shown under a channel before older ones are left out.
 const THREADS: usize = 8;
@@ -39,11 +39,13 @@ impl Sidebar {
         }
     }
 
+    /// A line that leads to a screen. It counts what is there for the
+    /// person; a dot says that something is new.
     fn link(
         id: impl Into<ElementId>,
         glyph: Glyph,
         text: &str,
-        count: usize,
+        (count, news): (usize, bool),
         to: Route,
         here: &Route,
     ) -> Stateful<Div> {
@@ -56,6 +58,9 @@ impl Sidebar {
             .font_weight(FontWeight::MEDIUM)
             .child(glyph.draw(if selected { TEXT } else { TEXT_SUB }))
             .child(div().flex_1().min_w_0().truncate().child(text.to_string()))
+            .when(news, |row| {
+                row.child(div().size(px(6.)).flex_none().rounded_full().bg(BLUE))
+            })
             .when(count > 0, |row| {
                 row.child(
                     div()
@@ -88,24 +93,6 @@ impl Sidebar {
                 .draw(TEXT_MUTED),
             )
     }
-
-    /// The tasks worth a line: what is under way, then what ended last.
-    fn threads<'a>(now: &'a Snapshot, channel: &Channel) -> Vec<&'a Task> {
-        let mut tasks: Vec<&Task> = now
-            .tasks
-            .iter()
-            .rev()
-            .filter(|task| task.channel_id == channel.id && task.session_id.is_some())
-            .collect();
-        tasks.sort_by_key(|task| match task.status {
-            TaskStatus::Waiting => 0,
-            TaskStatus::Running | TaskStatus::Pending => 1,
-            TaskStatus::Review => 2,
-            TaskStatus::Done | TaskStatus::Failed => 3,
-        });
-        tasks.truncate(THREADS);
-        tasks
-    }
 }
 
 impl Render for Sidebar {
@@ -118,6 +105,9 @@ impl Render for Sidebar {
         };
         let unread = now.reports.iter().filter(|report| !report.read).count();
         let needed = now.attention.len() + unread;
+        // GitHub has too many to count them with what the agents need.
+        let news = now.github.notifications.iter().any(|entry| entry.unread);
+        let reviews = now.reviews.len() + review_requests(&now).len();
         let working = now
             .tasks
             .iter()
@@ -141,13 +131,14 @@ impl Render for Sidebar {
                     SharedString::from(format!("channel-{}", channel.id)),
                     Glyph::Channel,
                     &channel.name,
-                    0,
+                    (0, false),
                     route,
                     &here,
                 )
                 .into_any_element(),
             );
-            let threads = Self::threads(&now, channel);
+            let mut threads = launched(&now, &channel.id);
+            threads.truncate(THREADS);
             if threads.is_empty() {
                 continue;
             }
@@ -232,7 +223,7 @@ impl Render for Sidebar {
                                 "inbox",
                                 Glyph::Inbox,
                                 "Inbox",
-                                needed,
+                                (needed, news),
                                 Route::Inbox,
                                 &here,
                             ))
@@ -240,7 +231,7 @@ impl Render for Sidebar {
                                 "reviews",
                                 Glyph::Reviews,
                                 "Reviews",
-                                now.reviews.len(),
+                                (reviews, false),
                                 Route::Reviews,
                                 &here,
                             ))
@@ -248,7 +239,7 @@ impl Render for Sidebar {
                                 "agents",
                                 Glyph::Agents,
                                 "Agents",
-                                working,
+                                (working, false),
                                 Route::Agents,
                                 &here,
                             )),
@@ -293,7 +284,7 @@ impl Render for Sidebar {
                                         "issues",
                                         Glyph::Issue,
                                         "Issue",
-                                        0,
+                                        (0, false),
                                         Route::Issues,
                                         &here,
                                     ))
@@ -301,7 +292,7 @@ impl Render for Sidebar {
                                         "pulls",
                                         Glyph::Pull,
                                         "Pull Request",
-                                        0,
+                                        (0, false),
                                         Route::Pulls,
                                         &here,
                                     ))

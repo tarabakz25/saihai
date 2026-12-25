@@ -53,6 +53,8 @@ pub const ORANGE: Color = Color(0xfab387);
 pub const GREEN: Color = Color(0xa6e3a1);
 pub const RED: Color = Color(0xf38ba8);
 pub const BLUE: Color = Color(0x89b4fa);
+/// The button that sends a message, under a white arrow.
+pub const SEND: Color = Color(0x2f7de1);
 pub const MAUVE: Color = Color(0xcba6f7);
 
 pub const FONT: &str = "Inter";

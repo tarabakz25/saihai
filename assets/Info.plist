@@ -33,6 +33,10 @@
 	<string>Copyright © 2026 tarabakz25. MIT License.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Saihai listens while you speak a message to an agent.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Saihai turns what you say into text on this Mac.</string>
 	<key>NSDesktopFolderUsageDescription</key>
 	<string>Saihai and the agents it runs read the repositories you add as channels.</string>
 	<key>NSDocumentsFolderUsageDescription</key>

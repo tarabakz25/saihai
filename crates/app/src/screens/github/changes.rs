@@ -350,7 +350,7 @@ impl Changes {
                     .py(px(6.))
                     .pl(px(80.))
                     .pr(px(14.))
-                    .child(remark(&detail.comments[comment], viewer.as_deref()))
+                    .child(remark(&detail.comments[comment], viewer.as_deref(), cx))
                     .into_any_element()
             }
             Row::Write => match &self.writing {
@@ -372,7 +372,7 @@ impl Changes {
                 .child(format!("Only the first {FILE_LIMIT} files are here. Open the pull request on GitHub for the rest."))
                 .into_any_element(),
         };
-        div().id(at).px(px(28.)).child(content).into_any_element()
+        div().id(at).px(px(24.)).child(content).into_any_element()
     }
 }
 
@@ -388,7 +388,7 @@ fn code_frame() -> Div {
 }
 
 /// What somebody said about a line.
-fn remark(comment: &Comment, viewer: Option<&str>) -> Div {
+fn remark(comment: &Comment, viewer: Option<&str>, cx: &App) -> Div {
     let who = Who::person(&comment.author, viewer);
     div()
         .max_w(px(640.))
@@ -407,7 +407,7 @@ fn remark(comment: &Comment, viewer: Option<&str>) -> Div {
                 .items_center()
                 .gap(px(8.))
                 .pb(px(4.))
-                .child(who.avatar(18.))
+                .child(who.avatar(18., cx))
                 .child(
                     div()
                         .flex_1()
@@ -444,7 +444,8 @@ impl Render for Changes {
             .child(
                 div()
                     .flex_none()
-                    .px(px(28.))
+                    .px(px(24.))
+                    .pt(px(12.))
                     .text_color(TEXT_SUB)
                     .child(format!(
                         "{viewed} of {} viewed. Press a line to comment on it.",
@@ -499,7 +500,10 @@ mod tests {
             additions: 2,
             deletions: 2,
             mergeable: Some(true),
+            behind: false,
             review: String::new(),
+            reviews: vec![],
+            requested: vec![],
             files: vec![
                 file("a.rs", "@@ -1,2 +1,2 @@\n a\n-b\n+c"),
                 file("logo.png", ""),

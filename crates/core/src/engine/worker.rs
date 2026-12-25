@@ -32,6 +32,9 @@ pub(super) struct Message {
     /// Says everything a new conversation needs to know.
     #[serde(default)]
     pub opening: bool,
+    /// Starts with the name of a command, and must reach the agent that way.
+    #[serde(default)]
+    pub command: bool,
     /// Which of the instructions given to a task this is, since the app
     /// started. 0 for anything else.
     #[serde(skip)]
@@ -60,6 +63,11 @@ pub(super) enum Order {
     Answer {
         request_id: String,
         allow: bool,
+    },
+    /// Go on with another model or effort.
+    Choose {
+        model: Option<String>,
+        effort: Option<String>,
     },
     /// End the current turn and forget what was queued.
     Stop,
@@ -94,6 +102,8 @@ struct Worker {
     /// When to give up on an agent that does not end its turn.
     cancel_by: Option<Instant>,
     text: String,
+    /// The agent has said something in this turn.
+    said: bool,
 }
 
 fn unfinished_key(session_id: &str) -> String {
@@ -135,8 +145,9 @@ impl Engine {
             closing: false,
             cancel_by: None,
             text: String::new(),
+            said: false,
         };
-        tokio::spawn(worker.work());
+        self.runtime.spawn(worker.work());
     }
 
     pub(super) fn close(&self, session_id: &str) {
@@ -155,12 +166,12 @@ impl Engine {
     fn launch_spec(&self, session: &Session) -> Result<LaunchSpec> {
         let channel = self.store.channel(&session.channel_id)?;
         let mcp = self.mcp.get().context("the engine has not started")?;
-        let (role, access, cwd, model, instructions, env) = match &session.task_id {
+        let (role, access, cwd, (model, effort), instructions, env) = match &session.task_id {
             None => (
                 Role::Main,
                 Access::Look,
                 channel.repo_path.clone(),
-                channel.main_model.clone(),
+                (channel.main_model.clone(), channel.main_effort.clone()),
                 prompts::main_instructions(&channel),
                 vec![],
             ),
@@ -177,7 +188,7 @@ impl Engine {
                         Access::Write
                     },
                     task.worktree.clone().context("the task has no worktree")?,
-                    model,
+                    (model, None),
                     prompts::task_instructions(&channel, &task),
                     task.port
                         .map(|port| ("PORT".to_string(), port.to_string()))
@@ -189,8 +200,10 @@ impl Engine {
         Ok(LaunchSpec {
             kind: session.agent,
             access,
+            permissions: channel.permissions,
             cwd,
             model: model.filter(|m| !m.trim().is_empty()),
+            effort: effort.filter(|e| !e.trim().is_empty()),
             instructions,
             resume: session.agent_session_id.clone(),
             mcp_url: mcp.url.clone(),
@@ -261,6 +274,12 @@ impl Worker {
                 if let Some(running) = &self.running {
                     running.handle.answer(&request_id, allow);
                     self.activity("Working");
+                }
+            }
+            // One that is not running gets them when it starts.
+            Order::Choose { model, effort } => {
+                if let Some(running) = &self.running {
+                    running.handle.choose(model, effort);
                 }
             }
             Order::Stop => {
@@ -341,13 +360,25 @@ impl Worker {
         };
         if let Some(current) = &mut self.current {
             // Several things said in a row are read as one.
-            while self.queue.front().is_some_and(|m| m.interrupt) {
+            // A command would take the rest for its input.
+            while !current.command
+                && self
+                    .queue
+                    .front()
+                    .is_some_and(|m| m.interrupt && !m.command)
+            {
                 let more = self.queue.pop_front().unwrap_or_default();
                 current.text.push_str("\n\n");
                 current.text.push_str(&more.text);
                 current.number = current.number.max(more.number);
             }
-            text.push_str(&current.text);
+            if current.command && !text.is_empty() {
+                text = self.engine.put_off(&self.session_id, text);
+            }
+            text = match current.command {
+                true if !text.is_empty() => format!("{}\n\n{text}", current.text),
+                _ => text + &current.text,
+            };
             if current.number > 0
                 && let Ok(session) = self.engine.store.session(&self.session_id)
                 && let Some(task) = &session.task_id
@@ -356,6 +387,7 @@ impl Worker {
             }
         }
         self.begun = true;
+        self.said = false;
         self.keep();
         self.activity("Thinking");
         handle.prompt(text);
@@ -433,6 +465,12 @@ impl Worker {
                     }
                 }
             }
+            AgentEvent::Commands(commands) => {
+                if let Ok(session) = self.engine.store.session(&self.session_id) {
+                    self.engine
+                        .keep_commands(&session.channel_id, session.agent, commands);
+                }
+            }
             AgentEvent::Usage { used, size } => {
                 if let Ok(mut session) = self.engine.store.session(&self.session_id) {
                     session.tokens_used = used;
@@ -476,6 +514,7 @@ impl Worker {
     fn flush(&mut self) {
         let text = std::mem::take(&mut self.text);
         if !text.trim().is_empty() {
+            self.said = true;
             self.engine.log(
                 &self.session_id,
                 &Event::Agent {
@@ -489,7 +528,7 @@ impl Worker {
 
     async fn end(&mut self, outcome: Outcome) {
         self.flush();
-        self.current = None;
+        let ended = self.current.take();
         self.begun = false;
         self.stopping = false;
         self.cancel_by = None;
@@ -510,7 +549,14 @@ impl Worker {
                     },
                 );
             }
-            Outcome::Ended => {}
+            Outcome::Ended => {
+                // Compacting, for one, happens without a word.
+                let silent = ended.filter(|message| message.command && !self.said);
+                if let Some(name) = silent.as_ref().and_then(|m| command_word(&m.text)) {
+                    let text = format!("{name} finished.");
+                    self.engine.log(&self.session_id, &Event::Notice { text });
+                }
+            }
         }
         match self.engine.store.session(&self.session_id) {
             Ok(session) => self.settle_turn(&session, outcome).await,
@@ -591,6 +637,18 @@ fn covered(command: &str, rules: &[String]) -> bool {
 }
 
 impl Engine {
+    /// Keeps what the main agent has to know for its next message, for a
+    /// command leaves no room for it. Returns what cannot wait.
+    fn put_off(&self, session_id: &str, record: String) -> String {
+        match self.store.session(session_id) {
+            Ok(session) if session.task_id.is_none() => {
+                self.note(&session.channel_id, record);
+                String::new()
+            }
+            _ => record,
+        }
+    }
+
     fn rules(&self, task_id: &str) -> Vec<String> {
         self.setting(&format!("rules:{task_id}"))
             .and_then(|json| serde_json::from_str(&json).ok())

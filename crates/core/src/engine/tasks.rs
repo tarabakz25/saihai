@@ -534,8 +534,11 @@ impl Engine {
             return Ok(());
         }
         self.set_setting(&format!("nudged:{id}"), "");
+        let agent = self.store.session(&session)?.agent;
+        let human = matches!(event, Event::Human { .. });
         let message = Message {
             interrupt: true,
+            command: human && self.is_command(&task.channel_id, agent, text),
             number: on_the_way.number,
             ..Message::new(text)
         };

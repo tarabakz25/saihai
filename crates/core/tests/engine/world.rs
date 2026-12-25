@@ -109,7 +109,11 @@ struct Agent {
     current: Mutex<Option<Arc<TurnState>>>,
     asked: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     alive: Arc<AtomicUsize>,
+    chosen: Arc<Mutex<Vec<Chosen>>>,
 }
+
+/// A model and an effort.
+type Chosen = (Option<String>, Option<String>);
 
 impl Drop for Agent {
     fn drop(&mut self) {
@@ -158,6 +162,10 @@ impl AgentHandle for Agent {
         if let Some(sender) = self.asked.lock().remove(request_id) {
             let _ = sender.send(allow);
         }
+    }
+
+    fn choose(&self, model: Option<String>, effort: Option<String>) {
+        self.chosen.lock().push((model, effort));
     }
 }
 
@@ -287,6 +295,8 @@ pub struct Agents {
     pub forget: AtomicBool,
     pub launches: AtomicUsize,
     alive: Arc<AtomicUsize>,
+    /// What running agents were told to go on with.
+    pub chosen: Arc<Mutex<Vec<Chosen>>>,
 }
 
 #[async_trait::async_trait]
@@ -314,7 +324,21 @@ impl Launcher for Agents {
             current: Mutex::default(),
             asked: Arc::default(),
             alive: self.alive.clone(),
+            chosen: self.chosen.clone(),
         }))
+    }
+
+    async fn options(&self, _: AgentKind, _: Option<String>) -> anyhow::Result<AgentOptions> {
+        Ok(AgentOptions::default())
+    }
+
+    async fn commands(&self, _: AgentKind, _: &Path) -> anyhow::Result<Vec<SlashCommand>> {
+        let command = |name: &str, skill| SlashCommand {
+            name: name.into(),
+            skill,
+            ..Default::default()
+        };
+        Ok(vec![command("/compact", false), command("/tidy", true)])
     }
 }
 
@@ -562,12 +586,12 @@ impl World {
     }
 
     pub async fn send(&self, text: &str) {
-        self.send_with(text, vec![], false).await;
+        self.send_with(text, vec![]).await;
     }
 
-    pub async fn send_with(&self, text: &str, refs: Vec<RefSnapshot>, plan_first: bool) {
+    pub async fn send_with(&self, text: &str, refs: Vec<RefSnapshot>) {
         let (id, text) = (self.channel.id.clone(), text.to_string());
-        let sent = self.run(|e| async move { e.send_message(&id, &text, refs, plan_first).await });
+        let sent = self.run(|e| async move { e.send_message(&id, &text, refs).await });
         sent.await.unwrap();
         self.until("a conversation", |s| {
             s.main_session(&self.channel.id).is_some()
@@ -602,9 +626,10 @@ impl World {
     pub async fn change_channel(&mut self, change: impl FnOnce(&mut Channel)) {
         change(&mut self.channel);
         let channel = self.channel.clone();
-        self.run(|e| async move { e.update_channel(channel) })
-            .await
-            .unwrap();
+        // The app does this on its own thread, where no runtime is at hand.
+        let engine = self.engine.as_ref().unwrap().1.clone();
+        let change = std::thread::spawn(move || engine.update_channel(channel));
+        change.join().unwrap().unwrap();
     }
 
     /// Has the main agent start one task and returns the task's first turn.
@@ -705,9 +730,11 @@ pub fn placeholder() -> Channel {
         main_agent: AgentKind::Claude,
         task_agent: AgentKind::Codex,
         main_model: None,
+        main_effort: None,
         task_model: None,
         max_agents: 3,
         plan_approval: PlanApproval::Multiple,
+        permissions: Permissions::Auto,
         auto_pr: true,
         created_at: 0,
     }

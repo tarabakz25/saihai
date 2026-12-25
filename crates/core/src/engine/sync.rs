@@ -17,6 +17,8 @@ const ACTIVE: Duration = Duration::from_secs(30);
 const VISIBLE: Duration = Duration::from_secs(60);
 /// The same for one that is not.
 const HIDDEN: Duration = Duration::from_secs(5 * 60);
+/// How often GitHub allows asking for notifications.
+const INBOX: Duration = Duration::from_secs(60);
 
 /// Marks the failed checks of one commit as dealt with.
 pub(super) fn ci_key(repo: &str, number: u64, sha: &str) -> String {
@@ -27,16 +29,24 @@ impl Engine {
     pub(super) async fn sync_forever(self: Arc<Self>) {
         let mut lists: HashMap<String, Instant> = HashMap::new();
         let mut pulls: HashMap<String, Instant> = HashMap::new();
+        let mut inbox: Option<Instant> = None;
         loop {
             if self.sync_all.swap(false, Ordering::Relaxed) {
                 lists.clear();
                 pulls.clear();
+                inbox = None;
                 if self.github.read().is_none() {
                     self.connect_github().await;
                 }
             }
             if let Err(error) = self.sync_due(&mut lists, &mut pulls).await {
                 tracing::error!(%error, "could not sync");
+            }
+            if inbox.is_none_or(|at| at.elapsed() >= INBOX)
+                && let Ok(github) = self.github()
+            {
+                inbox = Some(Instant::now());
+                self.sync_inbox(&github).await;
             }
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_secs(5)) => {}

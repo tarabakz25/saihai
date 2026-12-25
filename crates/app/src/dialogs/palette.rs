@@ -143,7 +143,7 @@ fn results(now: &Snapshot, here: Option<&str>, query: &str) -> Vec<Group> {
 }
 
 fn items(now: &Snapshot, query: &str) -> (u32, Group) {
-    let found = search(&now.items, query, MOST + 1, |_| true);
+    let found = search(&now.items, query, MOST + 1, |item| now.follows(&item.repo));
     let mut lines: Vec<Line> = found.into_iter().map(|item| item_line(now, item)).collect();
     // Found by a label or a person, it fits as loosely as by a hint.
     let best = lines
@@ -787,6 +787,7 @@ impl Render for Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screens::github::arrange::tests::channel;
     // GPUI has a `test` of its own.
     use std::prelude::v1::test;
 
@@ -805,24 +806,6 @@ mod tests {
             updated_at: 0,
             draft: false,
             ci: CiState::None,
-        }
-    }
-
-    fn channel(id: &str) -> Channel {
-        Channel {
-            id: id.into(),
-            name: id.into(),
-            repo_path: "/app".into(),
-            repo_slug: Some(format!("me/{id}")),
-            base_branch: "main".into(),
-            main_agent: AgentKind::Claude,
-            task_agent: AgentKind::Codex,
-            main_model: None,
-            task_model: None,
-            max_agents: 3,
-            plan_approval: PlanApproval::Multiple,
-            auto_pr: true,
-            created_at: 0,
         }
     }
 
@@ -947,6 +930,7 @@ mod tests {
             .map(|n| item(n, ItemKind::Issue, "同じ題名"))
             .collect();
         let now = Snapshot {
+            channels: vec![channel("app")],
             items: Arc::new(items),
             ..Default::default()
         };

@@ -13,7 +13,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use saihai_core::git::github_slug;
-use saihai_core::model::{AgentKind, Channel, PlanApproval, Snapshot};
+use saihai_core::model::{AgentKind, Channel, Permissions, PlanApproval, Snapshot};
 
 /// Agents at once, as the engine accepts them.
 const AGENTS: std::ops::RangeInclusive<u32> = 1..=10;
@@ -86,6 +86,18 @@ fn explained(approval: PlanApproval) -> &'static str {
         PlanApproval::Multiple => "One task starts at once. A plan with more waits in your inbox.",
         PlanApproval::Always => "Nothing starts before you approved it.",
         PlanApproval::Never => "Every plan starts at once.",
+    }
+}
+
+fn allowed(permissions: Permissions) -> &'static str {
+    match permissions {
+        Permissions::Auto => {
+            "Agents work on their own. A safety check looks at each step, and only what it holds back comes to your inbox."
+        }
+        Permissions::Bypass => {
+            "Agents run everything without a check, as you, anywhere on this Mac. Only for repositories you trust."
+        }
+        Permissions::Ask => "Commands wait in your inbox until you allow them.",
     }
 }
 
@@ -221,7 +233,8 @@ impl ChannelSettings {
         });
     }
 
-    /// A model belongs to one agent, so another agent starts from its default.
+    /// A model and its effort belong to one agent, so another agent starts
+    /// from its defaults.
     fn choose_agent(
         &mut self,
         main: bool,
@@ -250,6 +263,10 @@ impl ChannelSettings {
         *chosen = kind;
         let model = model.clone().filter(|_| kind == before).unwrap_or_default();
         input.update(cx, |input, cx| input.set_value(model, window, cx));
+        if main {
+            let effort = self.before.main_effort.clone();
+            self.after.main_effort = effort.filter(|_| kind == before);
+        }
         cx.notify();
     }
 
@@ -312,6 +329,31 @@ impl ChannelSettings {
                     cx.notify();
                 })),
         )
+    }
+
+    fn permissions_field(&self, cx: &mut Context<Self>) -> Div {
+        let options = Permissions::ALL.iter().map(|one| {
+            radio(("permissions", *one as usize), one.label())
+                // The text is indented, which its width does not know of.
+                .child(help(allowed(*one)).pr(px(20.)))
+        });
+        field(
+            "What coding agents may do",
+            RadioGroup::vertical("permissions")
+                .gap(px(10.))
+                .disabled(self.busy)
+                .selected_index(
+                    Permissions::ALL
+                        .iter()
+                        .position(|one| *one == self.after.permissions),
+                )
+                .children(options)
+                .on_change(cx.listener(|this, index: &usize, _, cx| {
+                    this.after.permissions = Permissions::ALL[*index];
+                    cx.notify();
+                })),
+        )
+        .child(help("Applies to agents that start from now on."))
     }
 
     fn render_removal(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -386,6 +428,7 @@ impl Render for ChannelSettings {
                     .disabled(busy),
             ))
             .child(self.approval_field(cx))
+            .child(self.permissions_field(cx))
             .child(setting(
                 "Open pull requests automatically",
                 "Pushes finished work and opens a pull request without asking.",
@@ -455,9 +498,11 @@ mod tests {
             main_agent: AgentKind::Claude,
             task_agent: AgentKind::Codex,
             main_model: Some("opus".into()),
+            main_effort: Some("high".into()),
             task_model: None,
             max_agents: 3,
             plan_approval: PlanApproval::Multiple,
+            permissions: Permissions::Auto,
             auto_pr: true,
             created_at: 0,
         }

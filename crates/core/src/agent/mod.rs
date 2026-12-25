@@ -9,9 +9,9 @@ mod install;
 pub use acp::AcpLauncher;
 pub(crate) use acp::clip;
 
-use crate::model::{AgentKind, ToolUse};
+use crate::model::{AgentKind, AgentOptions, Permissions, SlashCommand, ToolUse};
 use anyhow::Result;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -29,8 +29,11 @@ pub enum Access {
 pub struct LaunchSpec {
     pub kind: AgentKind,
     pub access: Access,
+    /// What a task's agent does without asking. The main agent only looks.
+    pub permissions: Permissions,
     pub cwd: PathBuf,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub instructions: String,
     /// The agent-side session to pick up again, when there is one.
     pub resume: Option<String>,
@@ -57,6 +60,8 @@ pub enum AgentEvent {
     Thinking,
     Tool(ToolUse),
     Permission(PermissionRequest),
+    /// All commands it has now.
+    Commands(Vec<SlashCommand>),
     Usage {
         used: u64,
         size: u64,
@@ -79,6 +84,8 @@ pub trait AgentHandle: Send + Sync {
     /// Ends the current turn; `TurnEnded` still follows.
     fn cancel(&self);
     fn answer(&self, request_id: &str, allow: bool);
+    /// Goes on with another model or effort. `None` leaves it as it is.
+    fn choose(&self, model: Option<String>, effort: Option<String>);
 }
 
 #[async_trait::async_trait]
@@ -89,4 +96,11 @@ pub trait Launcher: Send + Sync + 'static {
         spec: LaunchSpec,
         events: UnboundedSender<AgentEvent>,
     ) -> Result<Arc<dyn AgentHandle>>;
+
+    /// The models an agent offers, and the efforts of `model`, or of the one
+    /// it uses by itself.
+    async fn options(&self, kind: AgentKind, model: Option<String>) -> Result<AgentOptions>;
+
+    /// The commands and skills an agent has in a folder.
+    async fn commands(&self, kind: AgentKind, cwd: &Path) -> Result<Vec<SlashCommand>>;
 }

@@ -26,6 +26,9 @@ pub struct Pull {
     pub checks: Vec<(String, String, Option<String>)>,
     /// Author, association and text.
     pub comments: Vec<(String, String, String)>,
+    /// People asked to review, and labels.
+    pub requested: Vec<String>,
+    pub labels: Vec<String>,
 }
 
 #[derive(Default)]
@@ -33,6 +36,10 @@ pub struct Data {
     pub issues: Vec<(u64, String, String)>,
     pub issue_comments: Vec<(String, String)>,
     pub pulls: Vec<Pull>,
+    /// Id, kind of subject, its number, reason, and whether it is unread.
+    pub notifications: Vec<(String, &'static str, u64, &'static str, bool)>,
+    /// Pull requests elsewhere that wait for the person's review.
+    pub review_requests: Vec<(String, u64, String)>,
     /// `METHOD /path` of everything that was changed, with the payload.
     pub writes: Vec<(String, Value)>,
     /// Answers to give instead, by the start of `METHOD /path`.
@@ -137,7 +144,10 @@ impl Hub {
         json!({
             "number": pull.number, "title": pull.title, "body": pull.body, "state": pull.state,
             "merged_at": pull.merged.then_some("2026-12-25T00:00:00Z"),
-            "user": { "login": "me" }, "labels": [], "assignees": [], "draft": false,
+            "user": { "login": "me" }, "assignees": [], "draft": false,
+            "labels": pull.labels.iter().map(|name| label(name)).collect::<Value>(),
+            "requested_reviewers": pull.requested.iter()
+                .map(|login| json!({ "login": login })).collect::<Value>(),
             "created_at": stamp(0), "updated_at": stamp(data.clock),
             "head": { "ref": pull.head, "sha": self.head(&pull.head) },
             "base": { "ref": pull.base },
@@ -166,8 +176,38 @@ impl Hub {
         };
         let found = match parts.as_slice() {
             ["user"] => Some(json!({ "login": "me" })),
+            ["users", login] => (*login != "nobody").then(|| person(&self.url, login)),
+            ["notifications"] => Some(
+                data.notifications
+                    .iter()
+                    .map(|(id, kind, number, reason, unread)| {
+                        let place = if *kind == "Issue" { "issues" } else { "pulls" };
+                        json!({
+                            "id": id, "reason": reason, "unread": unread, "updated_at": stamp(5),
+                            "repository": { "full_name": REPO },
+                            "subject": {
+                                "type": kind, "title": format!("About {number}"),
+                                "url": format!("{}/repos/{REPO}/{place}/{number}", self.url),
+                            },
+                        })
+                    })
+                    .collect(),
+            ),
+            ["search", "issues"] if query.contains("review-requested") => {
+                let found = data.review_requests.iter().map(|(repo, number, title)| {
+                    json!({
+                        "repository_url": format!("{}/repos/{repo}", self.url),
+                        "number": number, "title": title, "state": "open", "body": "",
+                        "user": person(&self.url, "someone"), "pull_request": {},
+                        "created_at": stamp(0), "updated_at": stamp(1),
+                    })
+                });
+                Some(json!({ "items": found.collect::<Vec<_>>() }))
+            }
             ["repos", "me", "app"] => Some(json!({ "allow_squash_merge": true })),
             ["repos", "me", "app", rest @ ..] => match rest {
+                ["assignees"] => Some(json!([{ "login": "me" }, { "login": "ann" }])),
+                ["labels"] => Some(json!([label("bug"), label("needs work")])),
                 ["issues"] => {
                     let all = data.issues.iter().map(issue);
                     Some(all.chain(data.pulls.iter().map(as_issue)).collect())
@@ -226,6 +266,13 @@ impl Hub {
     fn write(&self, method: &Method, path: &str, payload: Value) -> (u16, Value) {
         let call = format!("{method} {path}");
         self.change(|data| data.writes.push((call, payload.clone())));
+        if let Some(id) = path.strip_prefix("/notifications/threads/") {
+            self.change(|data| {
+                let found = data.notifications.iter_mut().find(|n| n.0 == id);
+                found.expect("no such notification").4 = false;
+            });
+            return (205, json!(""));
+        }
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').skip(3).collect();
         let text = |key: &str| payload[key].as_str().unwrap_or_default().to_string();
         match parts.as_slice() {
@@ -266,6 +313,8 @@ impl Hub {
                         mergeable: Some(true),
                         checks: vec![],
                         comments: vec![],
+                        requested: vec![],
+                        labels: vec![],
                     });
                     Some(number)
                 });
@@ -287,6 +336,27 @@ impl Hub {
             ["pulls", number] => {
                 self.change_pull(number.parse().unwrap(), |pull| pull.base = text("base"));
                 (200, json!({}))
+            }
+            ["pulls", number, "requested_reviewers"] => {
+                let who = payload["reviewers"][0].as_str().unwrap().to_string();
+                self.change_pull(number.parse().unwrap(), |pull| {
+                    pull.requested.retain(|known| *known != who);
+                    if method == Method::POST {
+                        pull.requested.push(who);
+                    }
+                });
+                (200, json!({}))
+            }
+            ["issues", number, "labels", rest @ ..] => {
+                self.change_pull(number.parse().unwrap(), |pull| match rest {
+                    [name] => pull
+                        .labels
+                        .retain(|known| known.replace(' ', "%20") != *name),
+                    _ => pull
+                        .labels
+                        .push(payload["labels"][0].as_str().unwrap().into()),
+                });
+                (200, json!([]))
             }
             ["pulls", number, "merge"] => {
                 let number = number.parse().unwrap();
@@ -323,6 +393,14 @@ fn numbered(entries: impl Iterator<Item = Value>) -> Value {
         .collect()
 }
 
+fn label(name: &str) -> Value {
+    json!({ "name": name, "color": "d73a4a" })
+}
+
+fn person(url: &str, login: &str) -> Value {
+    json!({ "login": login, "avatar_url": format!("{url}/faces/{login}?v=4") })
+}
+
 fn stamp(second: i64) -> String {
     let at = chrono::DateTime::from_timestamp(1_790_000_000 + second, 0).unwrap();
     at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -335,8 +413,12 @@ async fn answer(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    assert_eq!(headers[header::AUTHORIZATION], "Bearer test-token");
     let call = format!("{method} {}", uri.path());
+    if let Some(login) = uri.path().strip_prefix("/faces/") {
+        assert!(!headers.contains_key(header::AUTHORIZATION));
+        return format!("the face of {login}").into_response();
+    }
+    assert_eq!(headers[header::AUTHORIZATION], "Bearer test-token");
     if hub
         .data
         .lock()

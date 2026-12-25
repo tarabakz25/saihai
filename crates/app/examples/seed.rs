@@ -45,9 +45,11 @@ impl Seed {
             main_agent: AgentKind::Claude,
             task_agent: AgentKind::Codex,
             main_model: None,
+            main_effort: Some("high".into()),
             task_model: None,
             max_agents: 3,
             plan_approval: PlanApproval::Multiple,
+            permissions: Permissions::Auto,
             auto_pr: true,
             created_at: self.at - age,
         };
@@ -215,6 +217,211 @@ fn sync_diff() -> FileDiff {
     )
 }
 
+/// What GitHub wants the person to see.
+fn fill_github_inbox(seed: &Seed) -> Result<()> {
+    let entry = |id: &str, repo: &str, subject: &str, number, title: &str, reason: &str, age| {
+        let place = match (subject, number) {
+            ("PullRequest", Some(number)) => format!("pull/{number}"),
+            (_, Some(number)) => format!("issues/{number}"),
+            _ => "actions".into(),
+        };
+        Notification {
+            id: id.into(),
+            repo: repo.into(),
+            subject: subject.into(),
+            title: title.into(),
+            number,
+            reason: reason.into(),
+            url: format!("https://github.com/{repo}/{place}"),
+            updated_at: seed.at - age * MINUTE,
+            unread: age < 600,
+        }
+    };
+    let mut request = seed.item(
+        "sample/design-system",
+        204,
+        ItemKind::PullRequest,
+        ItemState::Open,
+        "ボタンの余白をトークンにそろえる",
+        &[("enhancement", "89b4fa")],
+        &[],
+        0,
+        CiState::Passed,
+    );
+    request.author = "sample-contributor".into();
+    let inbox = GithubInbox {
+        notifications: vec![
+            entry(
+                "1",
+                "sample/design-system",
+                "PullRequest",
+                Some(204),
+                "ボタンの余白をトークンにそろえる",
+                "review_requested",
+                9,
+            ),
+            entry(
+                "2",
+                "sample/agent-app",
+                "Issue",
+                Some(42),
+                "GitHubとの差分同期を実装する",
+                "mention",
+                42,
+            ),
+            entry(
+                "3",
+                "sample/cli-tools",
+                "CheckSuite",
+                None,
+                "CI workflow run failed for main branch",
+                "ci_activity",
+                130,
+            ),
+            entry(
+                "4",
+                "sample/web-dashboard",
+                "Issue",
+                Some(88),
+                "一覧の検索が遅い",
+                "assign",
+                1500,
+            ),
+        ],
+        review_requests: vec![request],
+        read: true,
+        error: None,
+    };
+    let json = serde_json::to_string(&inbox)?;
+    seed.store.set_setting("github_inbox", &json)
+}
+
+/// Models as an agent offers them, which it is not asked for here.
+fn fill_options(store: &Store) -> Result<()> {
+    let offer = |value: &str, name: &str, description: &str| Offer {
+        value: value.into(),
+        name: name.into(),
+        description: description.into(),
+    };
+    let levels = ["Default", "Low", "Medium", "High", "Xhigh", "Max"];
+    let efforts = Efforts {
+        offers: levels
+            .map(|name| offer(&name.to_lowercase(), name, ""))
+            .into(),
+        usual: "default".into(),
+    };
+    let models = vec![
+        offer("default", "Default (recommended)", "Opus 5.6"),
+        offer("opus", "Opus 5.6", ""),
+        offer("fable", "Fable 5.2", ""),
+        offer("sonnet", "Sonnet 5.6", ""),
+        offer("haiku", "Haiku 5.5", ""),
+    ];
+    let options = |models: Vec<Offer>, efforts: Efforts, usual: &str| AgentOptions {
+        efforts: models
+            .iter()
+            .map(|model| (model.value.clone(), efforts.clone()))
+            .collect(),
+        models,
+        usual: usual.into(),
+    };
+    let claude = options(models, efforts, "default");
+    store.set_setting("options:claude", &serde_json::to_string(&claude)?)?;
+    let efforts = Efforts {
+        offers: ["Low", "Medium", "High", "Xhigh"]
+            .map(|name| offer(&name.to_lowercase(), name, ""))
+            .into(),
+        usual: "medium".into(),
+    };
+    let models = vec![
+        offer("codex-large", "Codex Large", ""),
+        offer("codex-small", "Codex Small", ""),
+    ];
+    let codex = options(models, efforts, "codex-large");
+    store.set_setting("options:codex", &serde_json::to_string(&codex)?)
+}
+
+/// What can be told an agent with a `/`.
+fn fill_commands(store: &Store, channel: &str) -> Result<()> {
+    let command = |name: &str, description: &str, hint: &str, skill: bool| SlashCommand {
+        name: name.into(),
+        description: description.into(),
+        hint: hint.into(),
+        skill,
+    };
+    let claude = [
+        command(
+            "/compact",
+            "Summarize the conversation to free up context",
+            "<instructions>",
+            false,
+        ),
+        command("/context", "Show what fills the context", "", false),
+        command("/usage", "Show what was used of the plan", "", false),
+        command("/init", "Write a CLAUDE.md for this repository", "", false),
+        command("/review", "Review a pull request", "<number>", false),
+        command(
+            "/create-issue",
+            "issueを、拾った人が再調査なしで着手できる形で書く",
+            "",
+            true,
+        ),
+        command(
+            "/write-pr-description",
+            "何がどう変わるのかが数秒で伝わるPRの本文を書く",
+            "",
+            true,
+        ),
+        command(
+            "/design:ux-copy",
+            "Write or review the words of an interface",
+            "",
+            true,
+        ),
+        command(
+            "/design:accessibility-review",
+            "Check contrast, keyboard use and target sizes",
+            "",
+            true,
+        ),
+        command(
+            "/web-perf",
+            "Measure how fast a page loads and responds",
+            "<url>",
+            true,
+        ),
+        command(
+            "/release-notes",
+            "Collect what changed since the last release",
+            "",
+            true,
+        ),
+    ];
+    let codex = [
+        command(
+            "/compact",
+            "Summarize the conversation to free up context",
+            "",
+            false,
+        ),
+        command("/review", "Review the uncommitted changes", "", false),
+        command(
+            "$create-issue",
+            "issueを、拾った人が再調査なしで着手できる形で書く",
+            "",
+            true,
+        ),
+    ];
+    store.set_setting(
+        &format!("commands:claude:{channel}"),
+        &serde_json::to_string(&claude)?,
+    )?;
+    store.set_setting(
+        &format!("commands:codex:{channel}"),
+        &serde_json::to_string(&codex)?,
+    )
+}
+
 fn main() -> Result<()> {
     let home: PathBuf = std::env::args_os()
         .nth(1)
@@ -377,7 +584,23 @@ fn main() -> Result<()> {
             additions: files.iter().map(|f| f.additions).sum(),
             deletions: files.iter().map(|f| f.deletions).sum(),
             mergeable: Some(true),
+            behind: number == 93,
             review: String::new(),
+            reviews: vec![
+                Review {
+                    id: format!("r{number}"),
+                    author: "sample-reviewer".into(),
+                    verdict: Verdict::Approved,
+                    created_at: at - 60 * MINUTE,
+                },
+                Review {
+                    id: format!("d{number}"),
+                    author: "sample-contributor".into(),
+                    verdict: Verdict::ChangesRequested,
+                    created_at: at - 40 * MINUTE,
+                },
+            ],
+            requested: vec!["sample-designer".into()],
             files,
             checks,
             comments: vec![
@@ -449,6 +672,26 @@ fn main() -> Result<()> {
         31,
         "saihai/ci",
         failed,
+        vec![sync_diff()],
+    ))?;
+
+    let running = vec![
+        check(6, "test", CiState::Running, 0, None),
+        check(7, "clippy", CiState::Passed, 41, None),
+        check(8, "fmt", CiState::Passed, 8, None),
+    ];
+    store.save_pull_detail(&detail(
+        "sample/agent-app",
+        129,
+        "virtual-list",
+        running,
+        vec![sync_diff()],
+    ))?;
+    store.save_pull_detail(&detail(
+        "sample/design-system",
+        204,
+        "button-spacing",
+        passed(),
         vec![sync_diff()],
     ))?;
 
@@ -770,6 +1013,11 @@ fn main() -> Result<()> {
             log: ci_log.into(),
         },
     )?;
+    fill_github_inbox(&seed)?;
+    fill_options(store)?;
+    for channel in ["agent-app", "web-dashboard", "cli-tools"] {
+        fill_commands(store, channel)?;
+    }
     println!("Filled {}", home.display());
     Ok(())
 }

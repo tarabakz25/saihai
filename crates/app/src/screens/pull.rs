@@ -1,33 +1,46 @@
 //! One pull request: what it does, its changes and its checks, up to the merge.
+//! It is a screen of its own, and part of the reviews.
 
-use super::github::arrange::{Key, Standing, at_work, standing};
+mod checks;
+mod head;
+mod side;
+mod timeline;
+
+use super::github::arrange::{Key, at_work};
 use super::github::changes::Changes;
-use super::github::comment::CommentBox;
+use super::github::comment::{CommentBox, Done};
 use super::github::list::PullOrder;
 use super::github::*;
 use crate::state::*;
 use crate::ui::glyph::*;
 use crate::ui::parts::*;
 use crate::ui::theme::*;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use crate::ui::writing::show_markdown;
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::{Disableable as _, IconName};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable as _, IconName, Selectable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use saihai_core::model::{Task, *};
+use side::{Menu, Offered};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-const ASIDE: f32 = 264.;
-/// Below this the facts move from the side into the overview.
+const ASIDE: f32 = 300.;
+/// Below this the facts move from the side into the summary.
 const BESIDE: f32 = 860.;
-/// Older entries wait behind a button, to keep the page light.
-const ACTIVITY: usize = 40;
+/// Text wider than this is hard to read.
+const COLUMN: f32 = 760.;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
-    Overview,
-    Files,
+    Summary,
+    Timeline,
+    Code,
     Checks,
 }
 
@@ -49,6 +62,9 @@ pub struct PullScreen {
     loading: bool,
     /// Why GitHub could not be asked.
     error: Option<String>,
+    /// Part of the reviews, which say when it is in sight.
+    embedded: bool,
+    in_sight: bool,
     tab: Tab,
     asking: Asking,
     busy: bool,
@@ -57,6 +73,13 @@ pub struct PullScreen {
     turned: HashSet<u64>,
     changes: Entity<Changes>,
     comment: Entity<CommentBox>,
+    timeline: ScrollHandle,
+    /// The person just wrote something, which will stand at the end.
+    to_end: bool,
+    menu: Option<Menu>,
+    offered: Offered,
+    /// The reviewer or label whose change is on its way.
+    changing: Option<String>,
     wanted: Entity<TextareaState>,
     focus: FocusHandle,
 }
@@ -133,15 +156,6 @@ fn unmerged_parent<'a>(
     task.and_then(named).or_else(below)
 }
 
-/// "2m 14s"
-fn duration(seconds: i64) -> String {
-    match seconds {
-        0..60 => format!("{seconds}s"),
-        60..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
-        _ => format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60),
-    }
-}
-
 /// The neighbours of a pull request in the list, and its place there.
 struct Neighbours {
     place: String,
@@ -166,6 +180,7 @@ impl PullScreen {
                 .auto_grow(1, 8)
                 .placeholder("What should change?")
         });
+        show_markdown(&wanted, cx);
         cx.subscribe_in(&wanted, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter {
                 secondary: true, ..
@@ -179,9 +194,21 @@ impl PullScreen {
             cx.notify();
         })
         .detach();
+        let comment = cx.new(|cx| CommentBox::new(repo.clone(), number, None, window, cx));
+        cx.subscribe(&comment, |this, _, _: &Done, cx| {
+            this.turn_to(Tab::Timeline, cx);
+            this.to_end = true;
+            this.timeline.scroll_to_bottom();
+        })
+        .detach();
         let mut this = Self {
             changes: cx.new(|cx| Changes::new(repo.clone(), number, cx)),
-            comment: cx.new(|cx| CommentBox::new(repo.clone(), number, None, window, cx)),
+            comment,
+            timeline: ScrollHandle::new(),
+            to_end: false,
+            menu: None,
+            offered: Offered::default(),
+            changing: None,
             repo,
             number,
             detail: None,
@@ -189,7 +216,9 @@ impl PullScreen {
             here: false,
             loading: false,
             error: None,
-            tab: Tab::Overview,
+            embedded: false,
+            in_sight: false,
+            tab: Tab::Summary,
             asking: Asking::Nothing,
             busy: false,
             all_activity: false,
@@ -201,16 +230,40 @@ impl PullScreen {
         this
     }
 
+    /// For the reviews, which show it beside their list.
+    pub fn embedded(
+        repo: String,
+        number: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(repo, number, window, cx);
+        this.embedded = true;
+        this
+    }
+
+    pub fn set_in_sight(&mut self, in_sight: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.in_sight = in_sight;
+        self.follow(window, cx);
+    }
+
     // ---- Data ----
 
     /// Reads the saved copy when it may have changed, and asks GitHub each
     /// time the person comes here. Does nothing while out of sight.
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = State::get(cx);
-        let here = matches!(&state.route, Route::Pull { repo, number } if *repo == self.repo && *number == self.number);
+        let here = match &state.route {
+            Route::Pull { repo, number } => {
+                !self.embedded && *repo == self.repo && *number == self.number
+            }
+            Route::Reviews => self.embedded && self.in_sight,
+            _ => false,
+        };
         let came = here && !self.here;
         self.here = here;
         if !here {
+            self.menu = None;
             self.asking = if self.busy {
                 self.asking
             } else {
@@ -224,7 +277,10 @@ impl PullScreen {
             self.read(window, cx);
         }
         if came {
-            self.focus.focus(window, cx);
+            // Beside a list, the list keeps the keyboard.
+            if !self.embedded {
+                self.focus.focus(window, cx);
+            }
             self.load(window, cx);
         }
     }
@@ -267,6 +323,9 @@ impl PullScreen {
         self.changes
             .update(cx, |changes, cx| changes.show(detail.clone(), cx));
         self.detail = Some(detail);
+        if std::mem::take(&mut self.to_end) {
+            self.timeline.scroll_to_bottom();
+        }
         cx.notify();
     }
 
@@ -373,44 +432,6 @@ impl PullScreen {
 
     // ---- The top ----
 
-    fn top(&self, page: &Page, narrow: bool, cx: &mut Context<Self>) -> Div {
-        let bar = header(cx)
-            .h_auto()
-            .min_h(px(48.))
-            .flex_wrap()
-            .gap(px(8.))
-            .py(px(7.))
-            .pr(px(14.))
-            .child(
-                ghost("back", if narrow { "" } else { "Pull Requests" })
-                    .accessibility_label("Pull Requests")
-                    .icon(Glyph::Back.kit().text_color(TEXT_SUB))
-                    .text_color(TEXT_SUB)
-                    .ml(px(-8.))
-                    .px(px(8.))
-                    .on_click(|_, _, cx| State::go(Route::Pulls, cx)),
-            )
-            .child(div().text_color(TEXT_DIM).child("/"))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(120.))
-                    .truncate()
-                    .child(format!("{} #{}", page.short, self.number)),
-            )
-            .children(self.steps(cx));
-        if page.item.is_none_or(|item| item.state != ItemState::Open) {
-            return bar;
-        }
-        let blocked = page.held.is_some() || self.busy || self.asking == Asking::Merge;
-        bar.children(self.second_action(page, cx)).child(
-            primary("merge", "Approve and merge")
-                .disabled(blocked)
-                .when_some(page.held.clone(), |button, reason| button.tooltip(reason))
-                .on_click(cx.listener(|this, _, window, cx| this.ask(Asking::Merge, window, cx))),
-        )
-    }
-
     /// The pull requests before and after this one in the list.
     fn steps(&self, cx: &App) -> Vec<AnyElement> {
         let order = cx
@@ -512,9 +533,12 @@ impl PullScreen {
                     .detail
                     .as_ref()
                     .map_or("the base branch", |detail| &detail.base_ref);
+                let viewer = page.now.viewer.as_ref();
+                let mine = page.item.is_some_and(|item| Some(&item.author) == viewer);
                 let working = page.task.is_some_and(Task::is_active);
                 let mut text = format!(
-                    "Merge #{} into {base} on GitHub? This cannot be undone.",
+                    "{} #{} into {base} on GitHub? This cannot be undone.",
+                    if mine { "Merge" } else { "Approve and merge" },
                     self.number
                 );
                 if working {
@@ -571,475 +595,6 @@ impl PullScreen {
         ))
     }
 
-    fn summary(&self, page: &Page, item: &GithubItem, cx: &mut Context<Self>) -> Div {
-        let mut tabs = vec![(Tab::Overview, "Overview".to_string())];
-        if let Some(detail) = &self.detail {
-            let passed = detail
-                .checks
-                .iter()
-                .filter(|check| check.state == CiState::Passed)
-                .count();
-            tabs.push((Tab::Files, format!("Files {}", detail.files.len())));
-            tabs.push((
-                Tab::Checks,
-                format!("Checks {passed}/{}", detail.checks.len()),
-            ));
-        }
-        let tabs = tabs.into_iter().map(|(tab, label)| {
-            let id = SharedString::from(label.split(' ').next().unwrap_or_default().to_string());
-            round_tab(id, label, self.tab == tab).on_click(cx.listener(move |this, _, _, cx| {
-                this.tab = tab;
-                cx.notify();
-            }))
-        });
-        let look = &page.look;
-        let open = item.state == ItemState::Open;
-        div()
-            .flex_none()
-            .px(px(28.))
-            .pt(px(26.))
-            .pb(px(18.))
-            .flex()
-            .flex_col()
-            .gap(px(18.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(9.))
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .line_height(relative(1.4))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(item.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_x(px(14.))
-                            .gap_y(px(6.))
-                            .text_color(TEXT_SUB)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.))
-                                    .text_color(look.color)
-                                    .child(icon(look.glyph, 14., look.color))
-                                    .child(page.standing.label()),
-                            )
-                            .children(self.detail.as_ref().map(|detail| {
-                                mono(format!("{} → {}", detail.head_ref, detail.base_ref))
-                                    .min_w_0()
-                                    .truncate()
-                            }))
-                            .children(
-                                self.detail
-                                    .as_ref()
-                                    .map(|detail| change_size(detail.additions, detail.deletions)),
-                            )
-                            .when(self.loading, |line| {
-                                line.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(7.))
-                                        .child(spinner(TEXT_MUTED))
-                                        .child("Refreshing"),
-                                )
-                            }),
-                    )
-                    .children(
-                        page.held
-                            .as_ref()
-                            .filter(|_| open && self.detail.is_some())
-                            .map(|reason| {
-                                div()
-                                    .text_color(ORANGE)
-                                    .child(format!("Cannot be merged yet. {reason}."))
-                            }),
-                    ),
-            )
-            .child(div().flex().flex_wrap().gap(px(6.)).children(tabs))
-    }
-
-    // ---- Overview ----
-
-    fn overview(
-        &self,
-        page: &Page,
-        item: &GithubItem,
-        beside: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let body = match item.body.trim() {
-            "" => div()
-                .text_color(TEXT_MUTED)
-                .child("No description.")
-                .into_any_element(),
-            body => div()
-                .text_size(px(14.))
-                .line_height(relative(1.75))
-                .child(markdown("body", body.to_string()))
-                .into_any_element(),
-        };
-        div()
-            .id("overview")
-            .size_full()
-            .overflow_y_scroll()
-            .px(px(28.))
-            .pb(px(28.))
-            .child(
-                div()
-                    .max_w(px(760.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(20.))
-                    .child(body)
-                    .when(!beside, |column| {
-                        column.child(
-                            self.facts(page, item)
-                                .pt(px(20.))
-                                .border_t_1()
-                                .border_color(LINE),
-                        )
-                    })
-                    .child(
-                        div()
-                            .pt(px(20.))
-                            .border_t_1()
-                            .border_color(LINE)
-                            .flex()
-                            .flex_col()
-                            .gap(px(14.))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Activity"))
-                            .children(self.activity(page, item, cx))
-                            .child(self.comment.clone()),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn activity(&self, page: &Page, item: &GithubItem, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let viewer = page.now.viewer.as_deref();
-        let maker = page.task.map_or_else(
-            || Who::person(&item.author, viewer),
-            |task| Who::agent(task.agent),
-        );
-        let mut entries = vec![entry(
-            maker,
-            "opened this pull request".into(),
-            item.created_at,
-            None,
-        )];
-        let comments = self
-            .detail
-            .as_ref()
-            .map_or(&[][..], |detail| &detail.comments);
-        let skipped = if self.all_activity {
-            0
-        } else {
-            comments.len().saturating_sub(ACTIVITY)
-        };
-        if skipped > 0 {
-            entries.push(
-                ghost(
-                    "earlier",
-                    format!("Show {}", count(skipped, "earlier comment")),
-                )
-                .text_color(ACCENT)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.all_activity = true;
-                    cx.notify();
-                }))
-                .into_any_element(),
-            );
-        }
-        entries.extend(comments[skipped..].iter().map(|comment| {
-            let what = match (&comment.place, comment.id.starts_with("review-")) {
-                (Some(place), _) => format!("commented on {place}"),
-                (None, true) => "reviewed".into(),
-                (None, false) => "commented".into(),
-            };
-            let said = div()
-                .mt(px(7.))
-                .px(px(14.))
-                .py(px(10.))
-                .rounded(px(9.))
-                .border_1()
-                .border_color(LINE)
-                .bg(CARD)
-                .line_height(relative(1.7))
-                .child(markdown(
-                    SharedString::from(comment.id.clone()),
-                    comment.body.clone(),
-                ));
-            entry(
-                Who::person(&comment.author, viewer),
-                what,
-                comment.created_at,
-                Some(said),
-            )
-        }));
-        if let Some(task) = page.task.filter(|task| task.is_active()) {
-            let look = task_look(&page.now, task);
-            entries.push(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(11.))
-                    .child(Who::agent(task.agent).avatar(22.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(task.agent.label()),
-                    )
-                    .child(div().text_color(look.color).child(look.label))
-                    .into_any_element(),
-            );
-        }
-        entries
-    }
-
-    // ---- Checks ----
-
-    fn checks(&self, detail: &PullDetail, cx: &mut Context<Self>) -> AnyElement {
-        let last = detail.checks.len().saturating_sub(1);
-        let rows = detail.checks.iter().enumerate().map(|(at, check)| {
-            div()
-                .when(at < last, |row| row.border_b_1().border_color(LINE))
-                .child(self.check(at, check, cx))
-        });
-        div()
-            .id("checks")
-            .size_full()
-            .overflow_y_scroll()
-            .px(px(28.))
-            .pb(px(28.))
-            .map(|page| match detail.checks.is_empty() {
-                true => page.child(
-                    div()
-                        .text_color(TEXT_MUTED)
-                        .child("No checks run on this pull request."),
-                ),
-                false => page.child(
-                    div()
-                        .max_w(px(760.))
-                        .border_1()
-                        .border_color(LINE)
-                        .rounded(px(9.))
-                        .overflow_hidden()
-                        .children(rows),
-                ),
-            })
-            .into_any_element()
-    }
-
-    fn check(&self, at: usize, check: &Check, cx: &mut Context<Self>) -> Div {
-        let (glyph, color, state) = match check.state {
-            CiState::Passed => (Glyph::Done, GREEN, "Passed"),
-            CiState::Failed => (Glyph::Failed, RED, "Failed"),
-            CiState::Running => (Glyph::Running, ACCENT, "Running"),
-            CiState::None => (Glyph::Queued, TEXT_MUTED, "Not run"),
-        };
-        let log = check.log.as_ref().filter(|log| !log.trim().is_empty());
-        let open =
-            log.is_some() && ((check.state == CiState::Failed) != self.turned.contains(&check.id));
-        let id = check.id;
-        // Shown as selected, a row has no hover: without a log there is nothing to press.
-        let line = row(("check", at), log.is_none())
-            .flex_1()
-            .min_w_0()
-            .gap(px(11.))
-            .h(px(32.))
-            .px(px(6.))
-            .child(icon(glyph, 14., color))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(check.name.clone()),
-            )
-            .child(div().flex_none().text_color(color).child(state))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(62.))
-                    .text_right()
-                    .text_color(TEXT_MUTED)
-                    .child(check.seconds.map(duration).unwrap_or_default()),
-            )
-            .child(div().w(px(10.)).flex_none().when(log.is_some(), |space| {
-                space.child(
-                    (if open {
-                        Glyph::ArrowDown
-                    } else {
-                        Glyph::ArrowRight
-                    })
-                    .draw(TEXT_MUTED),
-                )
-            }));
-        let line = match log {
-            Some(_) => line
-                .role(Role::Button)
-                .aria_label(format!("Log of {}", check.name))
-                .aria_expanded(open)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.turned.remove(&id) {
-                        this.turned.insert(id);
-                    }
-                    cx.notify();
-                })),
-            None => line
-                .role(Role::ListItem)
-                .bg(transparent_black())
-                .tab_stop(false)
-                .cursor_default(),
-        };
-        div()
-            .px(px(10.))
-            .py(px(6.))
-            .child(
-                div().flex().items_center().gap(px(4.)).child(line).child(
-                    match check.url.clone() {
-                        Some(url) => icon_button(
-                            ("check-link", at),
-                            Glyph::External,
-                            format!("Open {} on GitHub", check.name),
-                        )
-                        .on_click(move |_, _, cx| cx.open_url(&url))
-                        .into_any_element(),
-                        None => div().w(px(32.)).flex_none().into_any_element(),
-                    },
-                ),
-            )
-            .children(log.filter(|_| open).map(|log| {
-                div()
-                    .id(("log", at))
-                    .mt(px(4.))
-                    .mb(px(6.))
-                    .ml(px(31.))
-                    .mr(px(6.))
-                    .px(px(14.))
-                    .py(px(10.))
-                    .rounded(px(7.))
-                    .bg(CODE)
-                    .overflow_x_scroll()
-                    .child(
-                        mono(log.clone())
-                            .whitespace_nowrap()
-                            .line_height(relative(1.7))
-                            .text_color(if check.state == CiState::Failed {
-                                RED
-                            } else {
-                                TEXT_SUB
-                            }),
-                    )
-            }))
-    }
-
-    // ---- The side ----
-
-    fn facts(&self, page: &Page, item: &GithubItem) -> Div {
-        let (now, viewer) = (&page.now, page.now.viewer.as_deref());
-        let words =
-            |text: String, color: Color| div().min_w_0().truncate().text_color(color).child(text);
-        let plain = |text: String| words(text, TEXT);
-        let mut facts = div().flex().flex_col().gap(px(13.));
-        if let Some(detail) = &self.detail {
-            let review = if detail.review.is_empty() {
-                "Not reviewed"
-            } else {
-                &detail.review
-            };
-            let failed = detail
-                .checks
-                .iter()
-                .filter(|check| check.state == CiState::Failed)
-                .count();
-            let (checks, color) = match item.ci {
-                CiState::Failed if failed > 0 => (format!("{failed} failed"), RED),
-                state => (
-                    ci(state).0.trim_start_matches("Checks ").to_string(),
-                    ci(state).1,
-                ),
-            };
-            let conflicts = match detail.mergeable {
-                Some(true) => plain("None".into()),
-                Some(false) => words(format!("With {}", detail.base_ref), ORANGE),
-                None => words("GitHub is checking".into(), TEXT_MUTED),
-            };
-            facts = facts
-                .child(line("Review", plain(review.into())))
-                .child(line("Checks", words(capital(&checks), color)))
-                .child(line("Conflicts", conflicts))
-                .child(line(
-                    "Size",
-                    change_size(detail.additions, detail.deletions),
-                ))
-                .child(div().h(px(1.)).flex_none().my(px(7.)).bg(LINE));
-        }
-        let who = Who::has(item, page.task, viewer).map_or(String::new(), |who| who.name);
-        let labels: Vec<&str> = item
-            .labels
-            .iter()
-            .map(|label| label.name.as_str())
-            .collect();
-        let issues: Vec<Key> = page.task.map_or(vec![], |task| {
-            let of_task = now.links.iter().filter(|link| {
-                link.task_id == task.id
-                    && link.relation == LinkRelation::Source
-                    && (link.number, &link.repo) != (self.number, &self.repo)
-            });
-            of_task
-                .map(|link| (link.repo.clone(), link.number))
-                .collect()
-        });
-        let issue_links = issues.into_iter().enumerate().map(|(at, key)| {
-            let text = format!("#{}", key.1);
-            row(("issue", at), false)
-                .role(Role::Link)
-                .aria_label(format!("Open issue {text}"))
-                .text_color(ACCENT)
-                .child(text)
-                .on_click(move |_, _, cx| open_issue(key.clone(), cx))
-        });
-        let url = github_url(&self.repo, self.number, ItemKind::PullRequest);
-        facts
-            .child(line("Author", plain(who)))
-            .children((!labels.is_empty()).then(|| line("Labels", plain(labels.join(", ")))))
-            .children((issue_links.len() > 0).then(|| {
-                line(
-                    "Issue",
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap(px(8.))
-                        .children(issue_links),
-                )
-            }))
-            .children(
-                page.task
-                    .map(|task| line("Thread", thread_link("thread", now, task))),
-            )
-            .child(line(
-                "Edited",
-                plain(format!("{} ago", ago(item.updated_at))),
-            ))
-            .child(
-                secondary("open-on-github", "Open on GitHub")
-                    .icon(Glyph::External.kit())
-                    .mt(px(9.))
-                    .on_click(move |_, _, cx| cx.open_url(&url)),
-            )
-    }
-
     /// Before anything is known about the pull request.
     fn unknown(&self, cx: &mut Context<Self>) -> Div {
         match &self.error {
@@ -1075,12 +630,19 @@ impl PullScreen {
 /// What a render needs from the snapshot.
 struct Page<'a> {
     now: Arc<Snapshot>,
-    short: String,
     item: Option<&'a GithubItem>,
     task: Option<&'a Task>,
-    look: TaskLook,
-    standing: Standing,
     held: Option<String>,
+    /// There is room for the facts at the side.
+    beside: bool,
+}
+
+/// Pull requests of other repositories are only known from the request to
+/// review them until they are read.
+fn item_of<'a>(now: &'a Snapshot, repo: &str, number: u64) -> Option<&'a GithubItem> {
+    let mut requests = now.github.review_requests.iter();
+    now.item(repo, number)
+        .or_else(|| requests.find(|item| item.number == number && item.repo == repo))
 }
 
 fn capital(text: &str) -> String {
@@ -1090,103 +652,104 @@ fn capital(text: &str) -> String {
     })
 }
 
-fn line(label: &'static str, value: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .justify_between()
-        .gap(px(14.))
-        .child(div().flex_none().text_color(TEXT_MUTED).child(label))
-        .child(div().min_w_0().flex().justify_end().child(value))
-}
-
-/// One thing somebody did, and what they said.
-fn entry(who: Who, what: String, at: Millis, said: Option<Div>) -> AnyElement {
-    div()
-        .flex()
-        .gap(px(11.))
-        .child(who.avatar(22.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .pt(px(1.))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .flex_none()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(who.name),
+impl PullScreen {
+    fn summary(
+        &self,
+        page: &Page,
+        item: &GithubItem,
+        aside: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let body = match item.body.trim() {
+            "" => div()
+                .text_color(TEXT_MUTED)
+                .child("No description.")
+                .into_any_element(),
+            body => div()
+                .text_size(px(14.))
+                .line_height(relative(1.75))
+                .child(markdown("body", body.to_string()))
+                .into_any_element(),
+        };
+        div()
+            .id("summary")
+            .size_full()
+            .overflow_y_scroll()
+            .px(px(24.))
+            .py(px(16.))
+            .child(
+                div()
+                    .max_w(px(COLUMN))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .when(!aside, |column| {
+                        column.child(
+                            self.facts(page, item, cx)
+                                .pb(px(16.))
+                                .border_b_1()
+                                .border_color(LINE),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(TEXT_SUB)
-                                .child(what),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(12.))
-                                .text_color(TEXT_MUTED)
-                                .child(ago(at)),
-                        ),
-                )
-                .children(said),
-        )
-        .into_any_element()
+                    })
+                    .child(body),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for PullScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = State::get(cx).now.clone();
-        let item = now.item(&self.repo, self.number);
+        let item = item_of(&now, &self.repo, self.number);
         let task = now.task_for(&self.repo, self.number);
+        let room = room(window, cx);
+        let room = match self.embedded {
+            true => super::reviews::page_width(room),
+            false => room,
+        };
         let page = Page {
             now: now.clone(),
-            short: self
-                .repo
-                .rsplit('/')
-                .next()
-                .unwrap_or(&self.repo)
-                .to_string(),
             item,
             task,
-            look: item.map_or(
-                TaskLook {
-                    glyph: Glyph::Queued,
-                    color: TEXT_MUTED,
-                    label: "",
-                },
-                |item| look(&now, item, task),
-            ),
-            standing: item.map_or(Standing::Progress, |item| standing(&now, item, task)),
             held: item.and_then(|item| held_back(&now, item, self.detail.as_deref(), task)),
+            beside: room >= BESIDE,
         };
-        let beside = room(window, cx) >= BESIDE;
-        let frame = panel()
-            .flex_col()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+        let aside = page.beside && (self.embedded || State::get(cx).details_open);
+        let width = if aside { room - ASIDE } else { room };
+        let frame = match self.embedded {
+            true => div().size_full().flex(),
+            false => panel(),
+        };
+        let frame = frame.track_focus(&self.focus).on_key_down(cx.listener(
+            |this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && this.asking != Asking::Nothing && !this.busy {
                     this.asking = Asking::Nothing;
                     this.focus.focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
-            }))
-            .child(self.top(&page, room(window, cx) < 700., cx));
+            },
+        ));
+        let main = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(self.top(&page, width, cx));
         let Some(item) = item else {
-            return frame.child(self.unknown(cx));
+            return frame.child(main.child(self.unknown(cx)));
         };
         let content = match (self.tab, &self.detail) {
-            (Tab::Files, Some(_)) => self.changes.clone().into_any_element(),
+            (Tab::Summary, _) => self.summary(&page, item, aside, cx),
+            (Tab::Timeline, _) => self.timeline(&page, item, cx),
+            (Tab::Code, Some(_)) => self.changes.clone().into_any_element(),
             (Tab::Checks, Some(detail)) => self.checks(detail, cx),
-            _ => self.overview(&page, item, beside, cx),
+            (Tab::Code | Tab::Checks, None) => div()
+                .p(px(24.))
+                .text_color(TEXT_MUTED)
+                .child("Not read yet.")
+                .into_any_element(),
         };
         // Without a saved copy the error is all there is to say about it.
         let trouble = match (&self.detail, &self.error) {
@@ -1200,39 +763,41 @@ impl Render for PullScreen {
             )),
             _ => self.trouble(cx),
         };
-        frame
-            .children(self.question(&page, cx))
+        let question = self.question(&page, cx);
+        let below_a_strip = question.is_some() || trouble.is_some();
+        let main = main
+            .children(question)
             .children(trouble)
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .child(self.summary(&page, item, cx))
-                            .child(div().flex_1().min_h_0().child(content)),
-                    )
-                    .when(beside, |body| {
-                        body.child(
-                            self.facts(&page, item)
-                                .id("facts")
-                                .flex_none()
-                                .w(px(ASIDE))
-                                .h_full()
-                                .overflow_y_scroll()
-                                .border_l_1()
-                                .border_color(LINE)
-                                .px(px(22.))
-                                .py(px(26.)),
-                        )
-                    }),
+                self.head(&page, item, width, cx)
+                    .when(below_a_strip, |head| head.pt(px(12.))),
             )
+            .child(self.tabs(cx))
+            .child(div().flex_1().min_h_0().child(content))
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(24.))
+                    .pt(px(10.))
+                    .pb(px(14.))
+                    .border_t_1()
+                    .border_color(LINE)
+                    .child(self.comment.clone()),
+            );
+        frame.child(main).when(aside, |frame| {
+            frame.child(
+                self.facts(&page, item, cx)
+                    .id("facts")
+                    .flex_none()
+                    .w(px(ASIDE))
+                    .h_full()
+                    .overflow_y_scroll()
+                    .border_l_1()
+                    .border_color(LINE)
+                    .px(px(20.))
+                    .py(px(12.)),
+            )
+        })
     }
 }
 
@@ -1243,7 +808,7 @@ mod tests {
     // Not the attribute of the same name from GPUI.
     use std::prelude::v1::test;
 
-    fn detail(checks: &[(&str, CiState)]) -> PullDetail {
+    pub fn detail(checks: &[(&str, CiState)]) -> PullDetail {
         PullDetail {
             repo: "me/app".into(),
             number: 1,
@@ -1253,7 +818,10 @@ mod tests {
             additions: 0,
             deletions: 0,
             mergeable: Some(true),
+            behind: false,
             review: String::new(),
+            reviews: vec![],
+            requested: vec![],
             files: vec![],
             checks: checks
                 .iter()
@@ -1311,11 +879,6 @@ mod tests {
         );
         now.tasks[0].status = TaskStatus::Done;
         assert_eq!(held(&now, &detail(&[]), Some(&above)), None);
-    }
-
-    #[test]
-    fn writes_durations() {
-        assert_eq!([8, 134, 3720].map(duration), ["8s", "2m 14s", "1h 02m"]);
     }
 
     #[test]

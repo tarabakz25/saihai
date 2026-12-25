@@ -417,3 +417,29 @@ async fn a_draft_becomes_one_issue() {
     w.until("the issue", |s| s.item(REPO, number).is_some())
         .await;
 }
+
+#[tokio::test]
+async fn reviewers_and_labels_change_on_github() {
+    let mut w = World::new().await;
+    let turn = w.spawn("Feature").await;
+    let number = w.finish(turn, "a.txt").await.pr_number.unwrap();
+    let (people, labels) = w
+        .run(|e| async move { e.people_and_labels(REPO).await })
+        .await
+        .unwrap();
+    assert_eq!(people, ["me", "ann"]);
+    assert_eq!(labels[1].name, "needs work");
+
+    let ask = |ask| w.run(move |e| async move { e.ask_review(REPO, number, "ann", ask).await });
+    let detail = ask(true).await.unwrap();
+    assert_eq!(detail.reviewers("me"), [("ann", Verdict::Waiting)]);
+    assert!(ask(false).await.unwrap().reviewers("me").is_empty());
+
+    let label =
+        |on| w.run(move |e| async move { e.set_label(REPO, number, "needs work", on).await });
+    let has = |s: &Snapshot| !s.item(REPO, number).unwrap().labels.is_empty();
+    label(true).await.unwrap();
+    w.until("the label", |s| has(s)).await;
+    label(false).await.unwrap();
+    w.until("no label", |s| !has(s)).await;
+}

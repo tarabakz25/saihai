@@ -5,6 +5,7 @@ use crate::state::{Overlay, State, explain};
 use crate::ui::glyph::Glyph;
 use crate::ui::parts::*;
 use crate::ui::theme::*;
+use crate::ui::writing::show_markdown;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -77,6 +78,7 @@ impl NewIssue {
             TextareaState::new(window, cx)
                 .placeholder("Background, steps, what done looks like. Markdown works.")
         });
+        show_markdown(&body, cx);
         Self {
             _changes: [
                 cx.subscribe_in(

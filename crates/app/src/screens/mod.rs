@@ -3,13 +3,15 @@
 mod agents;
 mod channel;
 mod composer;
-mod github;
+pub mod github;
 mod inbox;
 mod issues;
 mod pull;
 mod pulls;
 mod reviews;
 mod thread;
+
+pub use reviews::requests as review_requests;
 
 use crate::state::Route;
 use gpui_kit::*;

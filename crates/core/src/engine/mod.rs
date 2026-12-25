@@ -1,5 +1,6 @@
 //! The part of the app that keeps running when no window is open.
 
+mod inbox;
 mod sync;
 mod tasks;
 mod tools;
@@ -82,6 +83,16 @@ pub struct Engine {
     workers: Mutex<HashMap<String, UnboundedSender<Order>>>,
     live: Mutex<HashMap<String, Live>>,
     sync: Mutex<HashMap<String, RepoSync>>,
+    inbox: Mutex<Arc<GithubInbox>>,
+    /// Notifications marked read here, and how new they were.
+    marked: Mutex<HashMap<String, Millis>>,
+    faces: Mutex<inbox::Faces>,
+    faces_wanted: Mutex<Vec<String>>,
+    draw: Notify,
+    options: Mutex<HashMap<AgentKind, AgentOptions>>,
+    commands: Mutex<Commands>,
+    /// Where work goes on, whichever thread asked for it.
+    runtime: tokio::runtime::Handle,
     /// Repositories on screen, which are refreshed more often.
     visible: Mutex<HashSet<String>>,
     sync_now: Notify,
@@ -99,6 +110,7 @@ pub struct Engine {
     data_changed: AtomicBool,
     items_changed: AtomicBool,
     snapshot: watch::Sender<Arc<Snapshot>>,
+    paused: bool,
     /// Keeps a second app from working on the same data.
     _lock: std::fs::File,
 }
@@ -127,6 +139,14 @@ impl Drop for OnTheWay<'_> {
             given.on_the_way -= 1;
         }
     }
+}
+
+fn commands_key(channel_id: &str, kind: AgentKind) -> String {
+    format!("commands:{}:{channel_id}", kind.as_str())
+}
+
+fn options_key(kind: AgentKind) -> String {
+    format!("options:{}", kind.as_str())
 }
 
 fn new_id() -> String {
@@ -164,6 +184,14 @@ impl Engine {
             workers: Mutex::default(),
             live: Mutex::default(),
             sync: Mutex::default(),
+            inbox: Mutex::default(),
+            marked: Mutex::default(),
+            faces: Mutex::default(),
+            faces_wanted: Mutex::default(),
+            draw: Notify::new(),
+            options: Mutex::default(),
+            commands: Mutex::default(),
+            runtime: tokio::runtime::Handle::current(),
             visible: Mutex::default(),
             sync_now: Notify::new(),
             sync_all: AtomicBool::new(false),
@@ -175,10 +203,14 @@ impl Engine {
             data_changed: AtomicBool::new(true),
             items_changed: AtomicBool::new(true),
             snapshot: watch::Sender::new(Arc::default()),
+            paused: options.paused,
             _lock: lock,
         });
         let mcp = McpServer::start(engine.clone()).await?;
         let _ = engine.mcp.set(mcp);
+        engine.load_inbox();
+        engine.load_options();
+        engine.load_commands()?;
         engine.publish()?;
         tokio::spawn(engine.clone().publish_changes());
         if options.paused {
@@ -192,6 +224,7 @@ impl Engine {
             }
             engine.sync_forever().await;
         });
+        engine.spawn(Engine::draw_faces);
         Ok(engine)
     }
 
@@ -205,7 +238,7 @@ impl Engine {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        tokio::spawn(work(self.arc()));
+        self.runtime.spawn(work(self.arc()));
     }
 
     // ---- What the UI reads ----
@@ -318,6 +351,9 @@ impl Engine {
         }
         next.live = self.live.lock().clone();
         next.sync = self.sync.lock().clone();
+        next.github = self.inbox.lock().clone();
+        next.options = self.options.lock().clone();
+        next.commands = self.commands.lock().clone();
         self.snapshot.send_replace(Arc::new(next));
         Ok(())
     }
@@ -408,9 +444,11 @@ impl Engine {
             main_agent: new.main_agent,
             task_agent: new.task_agent,
             main_model: None,
+            main_effort: None,
             task_model: None,
             max_agents: 3,
             plan_approval: PlanApproval::Multiple,
+            permissions: Permissions::default(),
             auto_pr: true,
             created_at: now(),
         };
@@ -427,11 +465,90 @@ impl Engine {
             "choose between 1 and 10 agents"
         );
         // Saving would bring a removed channel back.
-        self.store.channel(&channel.id)?;
+        let before = self.store.channel(&channel.id)?;
         self.store.save_channel(&channel)?;
         self.data_changed();
+        let chosen = |c: &Channel| (c.main_agent, c.main_model.clone(), c.main_effort.clone());
+        if chosen(&before) != chosen(&channel) && before.main_agent == channel.main_agent {
+            for session in self.store.sessions()? {
+                if session.channel_id == channel.id && session.task_id.is_none() {
+                    let (model, effort) = (channel.main_model.clone(), channel.main_effort.clone());
+                    self.order(&session.id, Order::Choose { model, effort });
+                }
+            }
+        }
         self.settle_soon(channel.id);
         Ok(())
+    }
+
+    fn load_options(&self) {
+        for kind in AgentKind::ALL {
+            let stored = self.setting(&options_key(*kind));
+            if let Some(options) = stored.and_then(|json| serde_json::from_str(&json).ok()) {
+                self.options.lock().insert(*kind, options);
+            }
+        }
+    }
+
+    /// Asks an agent which models it offers, and which efforts `model` has.
+    pub async fn learn_options(&self, kind: AgentKind, model: Option<String>) -> Result<()> {
+        ensure!(!self.paused, "nothing is started while the app is paused");
+        let mut found = self.launcher.options(kind, model).await?;
+        let json = {
+            let mut options = self.options.lock();
+            let known = options.entry(kind).or_default();
+            let new = std::mem::take(&mut found.efforts);
+            known.efforts.extend(new);
+            known.models = found.models;
+            known.usual = found.usual;
+            serde_json::to_string(known)?
+        };
+        self.set_setting(&options_key(kind), &json);
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    fn load_commands(&self) -> Result<()> {
+        for channel in self.store.channels()? {
+            for kind in AgentKind::ALL {
+                let stored = self.setting(&commands_key(&channel.id, *kind));
+                if let Some(commands) = stored.and_then(|json| serde_json::from_str(&json).ok()) {
+                    let key = (channel.id.clone(), *kind);
+                    self.commands.lock().insert(key, Arc::new(commands));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks an agent which commands and skills it has in a channel.
+    pub async fn learn_commands(&self, channel_id: &str, kind: AgentKind) -> Result<()> {
+        ensure!(!self.paused, "nothing is started while the app is paused");
+        let channel = self.store.channel(channel_id)?;
+        let commands = self.launcher.commands(kind, &channel.repo_path).await?;
+        self.keep_commands(channel_id, kind, commands);
+        Ok(())
+    }
+
+    fn keep_commands(&self, channel_id: &str, kind: AgentKind, commands: Vec<SlashCommand>) {
+        let json = serde_json::to_string(&commands).unwrap_or_default();
+        let key = (channel_id.to_string(), kind);
+        let before = self.commands.lock().insert(key, Arc::new(commands.clone()));
+        if before.is_none_or(|before| *before != commands) {
+            self.set_setting(&commands_key(channel_id, kind), &json);
+            self.changed.notify_one();
+        }
+    }
+
+    /// Whether a message starts with a command the agent is known to have.
+    /// Anything else with a `/`, like a path, is a message.
+    fn is_command(&self, channel_id: &str, kind: AgentKind, text: &str) -> bool {
+        let commands = self.commands.lock();
+        let known = commands.get(&(channel_id.to_string(), kind));
+        let (Some(word), Some(known)) = (command_word(text), known) else {
+            return false;
+        };
+        known.iter().any(|command| command.name == word)
     }
 
     /// Forgets a channel. The repository itself is left alone. Worktrees are
@@ -472,8 +589,19 @@ impl Engine {
 
     // ---- Talking to agents ----
 
-    /// The person's message to a channel's main agent.
+    /// The person's message to a channel's main agent. With `/plan` in front,
+    /// nothing starts before they have seen a plan.
     pub async fn send_message(
+        &self,
+        channel_id: &str,
+        text: &str,
+        refs: Vec<RefSnapshot>,
+    ) -> Result<()> {
+        let plan_first = plan_request(text).is_some();
+        self.message_main(channel_id, text, refs, plan_first).await
+    }
+
+    async fn message_main(
         &self,
         channel_id: &str,
         text: &str,
@@ -504,6 +632,19 @@ impl Engine {
         for item in &refs {
             references.push(prompts::reference(item, &self.item_note(item)?));
         }
+        if self.is_command(channel_id, session.agent, text) {
+            // What a new conversation has to know waits for the next message.
+            if let Some(seed) = seed.filter(|seed| !seed.is_empty()) {
+                self.note(channel_id, seed);
+            }
+            let message = Message {
+                opening: true,
+                command: true,
+                ..Message::new(prompts::command(text, &references))
+            };
+            self.order(&session.id, Order::Prompt(message));
+            return Ok(());
+        }
         let notes = self.take_notes(channel_id);
         let active: Vec<Task> = self
             .store
@@ -515,6 +656,11 @@ impl Engine {
             notes: &notes,
             active: &active,
             plan_first: plan_first || channel.plan_approval == PlanApproval::Always,
+        };
+        let text = match plan_request(text) {
+            Some("") => prompts::PLAN_THIS,
+            Some(request) => request,
+            None => text,
         };
         let message = prompts::message_to_main(text, &references, situation);
         self.tell_main(&session, seed, &message);
@@ -749,7 +895,7 @@ impl Engine {
                 }
                 let plan_first = self.setting(&format!("plan_first:{}", item.channel_id));
                 let plan_first = plan_first.is_some_and(|v| !v.is_empty());
-                self.send_message(&item.channel_id, &instructions, vec![], plan_first)
+                self.message_main(&item.channel_id, &instructions, vec![], plan_first)
                     .await?;
             }
             (
@@ -941,6 +1087,36 @@ impl Engine {
         let detail = self.github()?.pull(repo, number).await?;
         self.items_changed();
         Ok(detail)
+    }
+
+    /// People who can review in a repository, and the labels it has.
+    pub async fn people_and_labels(&self, repo: &str) -> Result<(Vec<String>, Vec<Label>)> {
+        let github = self.github()?;
+        tokio::try_join!(github.people(repo), github.labels(repo))
+    }
+
+    /// Asks somebody to review a pull request, or takes that back.
+    pub async fn ask_review(
+        &self,
+        repo: &str,
+        number: u64,
+        who: &str,
+        ask: bool,
+    ) -> Result<PullDetail> {
+        self.github()?.ask_review(repo, number, who, ask).await?;
+        self.load_pull(repo, number).await
+    }
+
+    /// Puts a label on a pull request, or takes it off.
+    pub async fn set_label(
+        &self,
+        repo: &str,
+        number: u64,
+        name: &str,
+        on: bool,
+    ) -> Result<PullDetail> {
+        self.github()?.set_label(repo, number, name, on).await?;
+        self.load_pull(repo, number).await
     }
 
     /// An issue or pull request by number, from GitHub if it is not here.

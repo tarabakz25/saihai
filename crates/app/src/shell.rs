@@ -69,6 +69,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-k", OpenPalette, None),
         KeyBinding::new("cmd-t", OpenPalette, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-alt-b", ToggleDetails, None),
         KeyBinding::new("cmd-n", NewInstruction, None),
         KeyBinding::new("cmd-i", NewIssue, None),
         KeyBinding::new("cmd-1", GoInbox, None),
@@ -121,6 +122,7 @@ pub fn bind(cx: &mut App) {
             MenuItem::action("Pull Requests", GoPulls),
             MenuItem::separator(),
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
+            MenuItem::action("Toggle Details", ToggleDetails),
             MenuItem::action("Sync with GitHub Now", SyncNow),
         ]),
     ]);
@@ -261,6 +263,7 @@ impl Render for Shell {
                 State::show((!open).then_some(Overlay::Palette), cx);
             })
             .on_action(|_: &ToggleSidebar, _, cx| State::toggle_sidebar(cx))
+            .on_action(|_: &ToggleDetails, _, cx| State::toggle_details(cx))
             .on_action(|_: &CloseOverlay, _, cx| State::show(None, cx))
             .on_action(|_: &AddChannel, _, cx| State::show(Some(Overlay::AddChannel), cx))
             .on_action(|_: &NewIssue, _, cx| {

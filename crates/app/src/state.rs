@@ -5,7 +5,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use saihai_core::Engine;
-use saihai_core::model::*;
+use saihai_core::model::{Notification as GithubNotification, *};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -14,6 +14,7 @@ gpui_kit::actions!(
     [
         OpenPalette,
         ToggleSidebar,
+        ToggleDetails,
         NewInstruction,
         NewIssue,
         AddChannel,
@@ -70,6 +71,8 @@ pub struct State {
     pub inbox_item: Option<String>,
     pub overlay: Option<Overlay>,
     pub sidebar_open: bool,
+    /// What is shown to the right of a conversation or a thread.
+    pub details_open: bool,
     /// Items chosen elsewhere for a channel's next message.
     pub handed_over: HashMap<String, Vec<RefSnapshot>>,
     before: Vec<Route>,
@@ -84,6 +87,7 @@ impl State {
         let now = changes.borrow_and_update().clone();
         let state = cx.new(|_| State {
             sidebar_open: engine.setting("sidebar").as_deref() != Some("closed"),
+            details_open: engine.setting("details").as_deref() != Some("closed"),
             engine,
             runtime,
             now,
@@ -163,6 +167,15 @@ impl State {
             state.sidebar_open = !state.sidebar_open;
             let saved = if state.sidebar_open { "open" } else { "closed" };
             state.engine.set_setting("sidebar", saved);
+            cx.notify();
+        });
+    }
+
+    pub fn toggle_details(cx: &mut App) {
+        Self::entity(cx).update(cx, |state, cx| {
+            state.details_open = !state.details_open;
+            let saved = if state.details_open { "open" } else { "closed" };
+            state.engine.set_setting("details", saved);
             cx.notify();
         });
     }
@@ -301,6 +314,60 @@ impl State {
                 post(cx, format!("review-{id}"), channel(&task.channel_id), body);
             }
         }
+        let news = github_news(&before.github, &self.now.github);
+        if news.len() > GITHUB_NEWS {
+            let body = format!("{} new notifications", news.len());
+            post(cx, "github".into(), "GitHub".into(), body);
+            return;
+        }
+        for entry in news {
+            let body = format!("{}: {}", reason(&entry.reason), entry.title);
+            post(cx, format!("github-{}", entry.id), entry.repo.clone(), body);
+        }
+    }
+}
+
+/// More notifications than this at once are only counted.
+const GITHUB_NEWS: usize = 3;
+
+/// What came up on GitHub between two looks at it.
+fn github_news<'a>(before: &GithubInbox, now: &'a GithubInbox) -> Vec<&'a GithubNotification> {
+    // The first look finds what has been there all along.
+    if !before.read || before.notifications == now.notifications {
+        return vec![];
+    }
+    let known: HashMap<&str, Millis> = before
+        .notifications
+        .iter()
+        .map(|n| (n.id.as_str(), n.updated_at))
+        .collect();
+    let latest = before.notifications.first().map_or(0, |n| n.updated_at);
+    now.notifications
+        .iter()
+        .filter(|n| n.unread)
+        .filter(|n| match known.get(n.id.as_str()) {
+            Some(at) => n.updated_at > *at,
+            // Older ones move up when others leave the list.
+            None => n.updated_at > latest,
+        })
+        .collect()
+}
+
+/// Why GitHub tells the person about something.
+pub fn reason(reason: &str) -> &'static str {
+    match reason {
+        "approval_requested" => "Approval requested",
+        "assign" => "Assigned to you",
+        "author" => "You opened this",
+        "ci_activity" => "Workflow run",
+        "comment" => "You commented here",
+        "invitation" => "Invitation",
+        "mention" => "You were mentioned",
+        "review_requested" => "Review requested",
+        "security_alert" => "Security alert",
+        "state_change" => "You changed its state",
+        "team_mention" => "Your team was mentioned",
+        _ => "Watching",
     }
 }
 
@@ -318,7 +385,7 @@ pub fn explain(error: &anyhow::Error) -> SharedString {
 
 #[cfg(test)]
 mod tests {
-    use super::explain;
+    use super::{GithubInbox, GithubNotification, explain, github_news};
     use core::prelude::v1::test;
 
     #[test]
@@ -327,5 +394,39 @@ mod tests {
         assert_eq!(said("choose a repository"), "Choose a repository.");
         assert_eq!(said("Really?"), "Really?");
         assert_eq!(said(""), ".");
+    }
+
+    #[test]
+    fn only_what_is_new_on_github_is_announced() {
+        let entry = |id: &str, updated_at, unread| GithubNotification {
+            id: id.into(),
+            repo: "me/app".into(),
+            subject: "Issue".into(),
+            title: String::new(),
+            number: None,
+            reason: "mention".into(),
+            url: String::new(),
+            updated_at,
+            unread,
+        };
+        let inbox = |notifications| GithubInbox {
+            notifications,
+            read: true,
+            ..Default::default()
+        };
+        let before = inbox(vec![entry("a", 5, true), entry("b", 3, false)]);
+        let now = inbox(vec![
+            entry("b", 9, true),
+            entry("c", 8, true),
+            entry("d", 7, false),
+            entry("a", 5, true),
+            entry("old", 1, true),
+        ]);
+        let news = |before, now| -> Vec<String> {
+            let news = github_news(before, now);
+            news.iter().map(|n| n.id.clone()).collect()
+        };
+        assert_eq!(news(&before, &now), ["b", "c"]);
+        assert!(news(&GithubInbox::default(), &now).is_empty());
     }
 }

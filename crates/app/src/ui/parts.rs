@@ -2,7 +2,7 @@
 
 use super::glyph::{Glyph, agent_logo, icon};
 use super::theme::*;
-use crate::state::{State, ToggleSidebar};
+use crate::state::{State, ToggleDetails, ToggleSidebar};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Disableable as _, Sizable as _};
@@ -88,6 +88,17 @@ pub fn header(cx: &App) -> Div {
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidebar), cx)),
             )
         })
+}
+
+/// Opens and closes what is shown to the right.
+pub fn details_button(cx: &App) -> Button {
+    let label = if State::get(cx).details_open {
+        "Close details ⌥⌘B"
+    } else {
+        "Open details ⌥⌘B"
+    };
+    icon_button("toggle-details", Glyph::SidebarRight, label)
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleDetails), cx))
 }
 
 pub fn title(text: impl Into<SharedString>) -> Div {
@@ -253,6 +264,24 @@ pub struct TaskLook {
     pub glyph: Glyph,
     pub color: Color,
     pub label: &'static str,
+}
+
+/// A channel's tasks that got an agent: what is under way, then what ended
+/// last.
+pub fn launched<'a>(now: &'a Snapshot, channel_id: &str) -> Vec<&'a Task> {
+    let mut tasks: Vec<&Task> = now
+        .tasks
+        .iter()
+        .rev()
+        .filter(|task| task.channel_id == channel_id && task.session_id.is_some())
+        .collect();
+    tasks.sort_by_key(|task| match task.status {
+        TaskStatus::Waiting => 0,
+        TaskStatus::Running | TaskStatus::Pending => 1,
+        TaskStatus::Review => 2,
+        TaskStatus::Done | TaskStatus::Failed => 3,
+    });
+    tasks
 }
 
 /// How a task's state is shown everywhere.

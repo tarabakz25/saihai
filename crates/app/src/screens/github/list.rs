@@ -1,7 +1,10 @@
 //! The table of issues or pull requests, with its tabs, search and menus.
 
+mod filter;
+
 use super::arrange::*;
 use super::*;
+use filter::Filtering;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, SelectAll};
 use gpui_kit::component::popover::Popover;
@@ -62,6 +65,8 @@ pub struct ItemList {
     pub beside: f32,
     scroll: UniformListScrollHandle,
     pub focus: FocusHandle,
+    filtering: Filtering,
+    menu_focus: FocusHandle,
     here: bool,
 }
 
@@ -109,6 +114,8 @@ impl ItemList {
             beside: 0.,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
+            filtering: Filtering::default(),
+            menu_focus: cx.focus_handle(),
             here: false,
         };
         this.arrive(window, cx);
@@ -284,6 +291,7 @@ impl ItemList {
             "f" if held.platform => self
                 .search
                 .update(cx, |search, cx| search.focus(window, cx)),
+            "f" if !held.modified() => self.show_filter(true, cx),
             "escape" if !self.chosen.is_empty() => self.clear(cx),
             "escape" => cx.emit(ListEvent::Leave),
             _ => return,
@@ -388,136 +396,17 @@ impl ItemList {
 
     // ---- Menus ----
 
-    fn menu(
-        &self,
-        id: &'static str,
-        mark: AnyElement,
-        label: &'static str,
-        active: bool,
-        content: fn(&mut Self, &mut Context<Self>) -> Div,
-        cx: &mut Context<Self>,
-    ) -> Popover {
+    fn sort_button(&self, cx: &mut Context<Self>) -> Popover {
         let this = cx.entity();
-        let button = Button::new(id)
-            .outline()
-            .child(mark)
-            .size(px(32.))
-            .rounded(px(16.))
-            .border_color(LINE_CARD)
-            .bg(if active { LINE_CARD } else { RAISED })
-            .selected(active)
-            .accessibility_label(label)
-            .tooltip(label);
-        Popover::new(SharedString::from(format!("{id}-menu")))
+        let mark = Glyph::Settings.draw(TEXT).into_any_element();
+        Popover::new("sort-menu")
             .anchor(Anchor::TopRight)
             .appearance(false)
-            .trigger(button)
+            .trigger(menu_button("sort", mark, "Sort and group", false))
             .content(move |_, window, cx| {
-                div()
-                    .id("menu")
-                    .w(px(MENU))
-                    .max_h(window.viewport_size().height - px(120.))
-                    .overflow_y_scroll()
-                    .p(px(6.))
-                    .rounded(px(11.))
-                    .border_1()
-                    .border_color(LINE_STRONG)
-                    .bg(RAISED)
-                    .shadow_lg()
-                    .child(this.update(cx, content))
+                let height = f32::from(window.viewport_size().height) - 120.;
+                menu_frame("sort-choices", MENU, height).child(this.update(cx, Self::sort_menu))
             })
-    }
-
-    fn filter_menu(&mut self, cx: &mut Context<Self>) -> Div {
-        let names = &self.names;
-        let viewer = self.from.viewer.as_deref();
-        let mut menu = div().flex().flex_col();
-        let mut section = |heading: &'static str, choices: Vec<(Pick, String, Option<Color>)>| {
-            if choices.is_empty() {
-                return;
-            }
-            let options = choices.into_iter().map(|(pick, label, dot)| {
-                let on = self.wish.picks.contains(&pick);
-                option(format!("{heading}-{label}"), label, dot, on).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.wish.flip(pick.clone());
-                        this.wished(cx);
-                    },
-                ))
-            });
-            menu.extend([menu_heading(heading).into_any_element()]);
-            menu.extend(options.map(IntoElement::into_any_element));
-        };
-        let labels = self.offers.labels.iter();
-        let labels = labels
-            .map(|l| {
-                (
-                    Pick::Label(l.name.clone()),
-                    l.name.clone(),
-                    Some(label_color(l)),
-                )
-            })
-            .collect();
-        let repos = self.offers.repos.iter();
-        let repos = repos
-            .map(|r| {
-                (
-                    Pick::Repo(r.clone()),
-                    names.get(r).unwrap_or(r).clone(),
-                    None,
-                )
-            })
-            .collect();
-        let people = self.offers.people.iter();
-        let people = people
-            .map(|p| (Pick::Person(p.clone()), Who::person(p, viewer).name, None))
-            .collect();
-        let agents = AgentKind::ALL
-            .iter()
-            .map(|a| (Pick::Agent(*a), a.label().to_string(), None))
-            .collect();
-        if self.wish.kind == ItemKind::Issue {
-            let state = |state, label: &str| (Pick::State(state), label.to_string(), None);
-            section(
-                "State",
-                vec![
-                    state(ItemState::Open, "Open"),
-                    state(ItemState::Closed, "Closed"),
-                ],
-            );
-            section("Label", labels);
-            section("Repository", repos);
-            section("Assignee", people);
-        } else {
-            let check = |ci| {
-                (
-                    Pick::Checks(ci),
-                    super::ci(ci).0.to_string(),
-                    Some(super::ci(ci).1),
-                )
-            };
-            section(
-                "Checks",
-                [CiState::Failed, CiState::Running, CiState::Passed]
-                    .map(check)
-                    .to_vec(),
-            );
-            section("Label", labels);
-            section("Repository", repos);
-            section("Author", people);
-        }
-        section("Agent", agents);
-        if self.wish.picks != Wish::usual(self.wish.kind) {
-            menu = menu.child(divider()).child(
-                option("reset-filter".into(), "Reset filters".into(), None, false).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.wish.picks = Wish::usual(this.wish.kind);
-                        this.wished(cx);
-                    }),
-                ),
-            );
-        }
-        menu
     }
 
     fn sort_menu(&mut self, cx: &mut Context<Self>) -> Div {
@@ -606,7 +495,6 @@ impl ItemList {
                     this.wished(cx);
                 }))
             });
-        let filtered = self.wish.picks != Wish::usual(self.wish.kind);
         div()
             .flex_none()
             .flex()
@@ -649,22 +537,8 @@ impl ItemList {
                             .aria_label("Search"),
                     ),
             )
-            .child(self.menu(
-                "filter",
-                filter_mark(),
-                "Filter",
-                filtered,
-                Self::filter_menu,
-                cx,
-            ))
-            .child(self.menu(
-                "sort",
-                Glyph::Settings.draw(TEXT).into_any_element(),
-                "Sort and group",
-                false,
-                Self::sort_menu,
-                cx,
-            ))
+            .child(self.filter_button(cx))
+            .child(self.sort_button(cx))
     }
 
     // ---- Rows ----
@@ -884,7 +758,7 @@ impl ItemList {
                 .child(none.border_color(LINE_STRONG))
                 .into_any_element();
         };
-        let cell = cell.child(who.avatar(20.)).when(wide, |cell| {
+        let cell = cell.child(who.avatar(20., cx)).when(wide, |cell| {
             cell.child(div().min_w_0().truncate().child(who.name.clone()))
         });
         let Some(task) = task.filter(|task| item.kind == ItemKind::PullRequest || at_work(task))
@@ -1068,7 +942,8 @@ fn offers(now: &Snapshot, wish: &Wish) -> Offers {
         .filter_map(|c| c.repo_slug.as_deref())
         .collect();
     let mut people: HashSet<&str> = HashSet::new();
-    for item in now.items.iter().filter(|item| item.kind == wish.kind) {
+    let here = |item: &&GithubItem| item.kind == wish.kind && now.follows(&item.repo);
+    for item in now.items.iter().filter(here) {
         repos.insert(&item.repo);
         labels.extend(item.labels.iter().map(|label| (label.name.as_str(), label)));
         match item.kind {
@@ -1102,6 +977,38 @@ fn filter_mark() -> AnyElement {
         .into_any_element()
 }
 
+/// The round button that opens a menu.
+fn menu_button(id: &'static str, mark: AnyElement, label: &'static str, active: bool) -> Button {
+    Button::new(id)
+        .outline()
+        .child(mark)
+        .size(px(32.))
+        .rounded(px(16.))
+        .border_color(LINE_CARD)
+        .bg(if active { LINE_CARD } else { RAISED })
+        .selected(active)
+        .accessibility_label(label)
+        .tooltip(label)
+}
+
+/// What the lines of a menu are drawn on.
+pub fn menu_frame(id: impl Into<ElementId>, width: f32, height: f32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .flex_col()
+        .w(px(width))
+        .max_h(px(height.max(160.)))
+        .overflow_y_scroll()
+        .p(px(6.))
+        .rounded(px(11.))
+        .border_1()
+        .border_color(LINE_STRONG)
+        .bg(RAISED)
+        .shadow_lg()
+}
+
 fn menu_heading(text: &'static str) -> Div {
     div()
         .px(px(9.))
@@ -1112,7 +1019,7 @@ fn menu_heading(text: &'static str) -> Div {
         .child(text)
 }
 
-fn divider() -> Div {
+pub fn divider() -> Div {
     div()
         .flex_none()
         .h(px(1.))
@@ -1121,7 +1028,7 @@ fn divider() -> Div {
         .bg(LINE_CARD)
 }
 
-fn option(id: String, label: String, dot: Option<Color>, on: bool) -> Stateful<Div> {
+pub fn option(id: String, label: String, mark: Option<AnyElement>, on: bool) -> Stateful<Div> {
     row(SharedString::from(id), false)
         .role(Role::MenuItemCheckBox)
         .aria_label(label.clone())
@@ -1131,7 +1038,7 @@ fn option(id: String, label: String, dot: Option<Color>, on: bool) -> Stateful<D
         .h(px(32.))
         .px(px(9.))
         .rounded(px(6.))
-        .children(dot.map(|dot| div().size(px(8.)).flex_none().rounded_full().bg(dot)))
+        .children(mark)
         .child(div().flex_1().min_w_0().truncate().child(label))
         .when(on, |option| option.child(icon(Glyph::Check, 14., ACCENT)))
 }

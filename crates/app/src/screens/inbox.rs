@@ -2,6 +2,7 @@
 
 mod asks;
 mod mark;
+mod notifications;
 mod selection;
 mod updates;
 mod welcome;
@@ -34,6 +35,8 @@ const PAUSE: Duration = Duration::from_millis(600);
 enum Tab {
     NeedsYou,
     Updates,
+    /// The person's notifications there.
+    Github,
 }
 
 pub struct Inbox {
@@ -42,6 +45,7 @@ pub struct Inbox {
     only: Option<String>,
     asks: Selection,
     updates: Selection,
+    notifications: Selection,
     /// What is under way: ids of items being settled, and of other work.
     busy: HashSet<String>,
     /// Those of `busy` that were settled and are about to disappear.
@@ -54,7 +58,7 @@ pub struct Inbox {
     choices: HashMap<String, usize>,
     /// The log of the task that asks for permission.
     activity: Option<Entity<Log>>,
-    /// Reports read since the tab was opened. They keep their place until then.
+    /// Entries read since the tab was opened. They keep their place until then.
     just_read: HashSet<String>,
     reading: Option<gpui_kit::Task<()>>,
     moved_at: Option<Instant>,
@@ -111,6 +115,30 @@ fn updates<'a>(
     reports
 }
 
+/// Notifications, unread first and then newest first.
+fn notifications<'a>(
+    now: &'a Snapshot,
+    only: Option<&str>,
+    just_read: &HashSet<String>,
+) -> Vec<&'a Notification> {
+    let repo = only
+        .and_then(|id| now.channel(id))
+        .map(|channel| channel.repo_slug.as_deref().unwrap_or_default());
+    let mut entries: Vec<&Notification> = now
+        .github
+        .notifications
+        .iter()
+        .filter(|entry| repo.is_none_or(|repo| repo == entry.repo))
+        .collect();
+    entries.sort_by_key(|entry| {
+        (
+            !entry.unread && !just_read.contains(&entry.id),
+            std::cmp::Reverse(entry.updated_at),
+        )
+    });
+    entries
+}
+
 fn channel_name(now: &Snapshot, id: &str) -> String {
     now.channel(id)
         .map(|channel| channel.name.clone())
@@ -151,6 +179,7 @@ impl Inbox {
             only: None,
             asks: Selection::default(),
             updates: Selection::default(),
+            notifications: Selection::default(),
             busy: HashSet::new(),
             settling: HashSet::new(),
             input,
@@ -258,6 +287,13 @@ impl Inbox {
                     .collect();
                 change(&mut self.updates, &rows)
             }
+            Tab::Github => {
+                let rows: Vec<&str> = notifications(now, only, &self.just_read)
+                    .iter()
+                    .map(|n| n.id.as_str())
+                    .collect();
+                change(&mut self.notifications, &rows)
+            }
         }
     }
 
@@ -265,6 +301,7 @@ impl Inbox {
         match self.tab {
             Tab::NeedsYou => self.asks.id.as_deref(),
             Tab::Updates => self.updates.id.as_deref(),
+            Tab::Github => self.notifications.id.as_deref(),
         }
     }
 
@@ -282,6 +319,7 @@ impl Inbox {
         }
         if by_person {
             self.start_reading(window, cx);
+            self.fetch_subject(window, cx);
         }
     }
 
@@ -335,10 +373,10 @@ impl Inbox {
         self.reading = None;
         self.shown = id;
         self.page_scroll.set_offset(Point::default());
-        let at = if self.tab == Tab::NeedsYou {
-            self.asks.at()
-        } else {
-            self.updates.at()
+        let at = match self.tab {
+            Tab::NeedsYou => self.asks.at(),
+            Tab::Updates => self.updates.at(),
+            Tab::Github => self.notifications.at(),
         };
         self.list_scroll.scroll_to_item(at, ScrollStrategy::Nearest);
         cx.notify();
@@ -351,6 +389,10 @@ impl Inbox {
             Tab::NeedsYou => self.asks.pick(id),
             Tab::Updates => {
                 self.updates.pick(id.clone());
+                self.mark_read(id, cx);
+            }
+            Tab::Github => {
+                self.notifications.pick(id.clone());
                 self.mark_read(id, cx);
             }
         }
@@ -400,6 +442,12 @@ impl Inbox {
             Tab::Updates => {
                 if let Some(report) = now.reports.iter().find(|report| report.id == id) {
                     self.open_report(report, cx);
+                }
+            }
+            Tab::Github => {
+                let mut all = now.github.notifications.iter();
+                if let Some(notification) = all.find(|n| n.id == id) {
+                    self.open_notification(notification, cx);
                 }
             }
         }
@@ -457,7 +505,7 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) -> Div {
         let selected = self.selected() == Some(id.as_str());
-        let seen = self.tab == Tab::Updates && !unread;
+        let seen = self.tab != Tab::NeedsYou && !unread;
         let [first, second] = words;
         let line = row(SharedString::from(format!("item-{id}")), selected)
             // The list as a whole takes the keyboard.
@@ -553,6 +601,16 @@ impl Inbox {
                 };
                 reports.iter().map(row).collect()
             }
+            Tab::Github => {
+                let entries = notifications(&now, only, &self.just_read);
+                let entries = entries.get(range).unwrap_or_default();
+                let row = |entry: &&Notification| {
+                    let words = [one_line(&entry.title), notifications::place(entry)];
+                    let (id, mark) = (entry.id.clone(), Mark::about(entry));
+                    self.row_of(id, mark, words, entry.updated_at, entry.unread, cx)
+                };
+                entries.iter().map(row).collect()
+            }
         }
     }
 
@@ -596,10 +654,12 @@ impl Inbox {
         let (unread, all) = reports.fold((0, 0), |(unread, all), report| {
             (unread + usize::from(!report.read), all + 1)
         });
-        let count = if self.tab == Tab::NeedsYou {
-            waiting
-        } else {
-            all
+        let entries = notifications(now, only, &self.just_read);
+        let new = entries.iter().filter(|n| n.unread).count();
+        let count = match self.tab {
+            Tab::NeedsYou => waiting,
+            Tab::Updates => all,
+            Tab::Github => entries.len(),
         };
         let pill = |id: &'static str, label: String, this: Tab, cx: &mut Context<Self>| {
             let on = self.tab == this;
@@ -650,8 +710,10 @@ impl Inbox {
                         format!("Updates {unread}"),
                         Tab::Updates,
                         cx,
-                    )),
+                    ))
+                    .child(pill("github", format!("GitHub {new}"), Tab::Github, cx)),
             )
+            .children(self.github_trouble(now))
             .child(
                 div()
                     .id("inbox-list")
@@ -659,10 +721,10 @@ impl Inbox {
                     .tab_index(0)
                     .key_context("InboxList")
                     .role(Role::ListBox)
-                    .aria_label(if self.tab == Tab::NeedsYou {
-                        "Needs you"
-                    } else {
-                        "Updates"
+                    .aria_label(match self.tab {
+                        Tab::NeedsYou => "Needs you",
+                        Tab::Updates => "Updates",
+                        Tab::Github => "GitHub notifications",
                     })
                     .on_action(cx.listener(|this, _: &Act, window, cx| this.enter(window, cx)))
                     .flex_1()
@@ -693,7 +755,7 @@ impl Inbox {
                     .text_color(TEXT_MUTED)
                     .child(hint("↑↓ Navigate".into()))
                     .when_some(action, |bar, action| bar.child(hint(format!("⏎ {action}"))))
-                    .when(self.tab == Tab::Updates, |bar| {
+                    .when(self.tab != Tab::NeedsYou, |bar| {
                         bar.child(hint("E Done".into()))
                     }),
             )
@@ -710,6 +772,11 @@ impl Inbox {
             Tab::Updates => {
                 let report = now.reports.iter().find(|report| report.id == id)?;
                 Some(updates::open_name(now, report).into())
+            }
+            Tab::Github => {
+                let mut all = now.github.notifications.iter();
+                let notification = all.find(|n| n.id == id)?;
+                Some(notifications::open_name(now, notification).into())
             }
         }
     }
@@ -731,6 +798,11 @@ impl Inbox {
                     .find(|report| Some(report.id.as_str()) == id);
                 report.map(|report| self.report_page(now, report, cx))
             }
+            Tab::Github => {
+                let mut all = now.github.notifications.iter();
+                let notification = all.find(|n| Some(n.id.as_str()) == id);
+                notification.map(|entry| self.notification_page(now, entry, cx))
+            }
         };
         let nothing = || match self.tab {
             Tab::NeedsYou => empty(
@@ -738,6 +810,10 @@ impl Inbox {
                 "New approvals and questions appear here.",
             ),
             Tab::Updates => empty("No updates yet", "Reports from your agents appear here."),
+            Tab::Github => empty(
+                "No notifications",
+                "What GitHub notified you about in the last 14 days appears here.",
+            ),
         };
         content.unwrap_or_else(|| nothing().into_any_element())
     }

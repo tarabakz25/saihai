@@ -1,19 +1,30 @@
 //! The box a person writes to the main agent in. Typing `#` offers issues and
 //! pull requests; pasting a GitHub address attaches it.
 
-use crate::state::State;
+mod model;
+mod model_menu;
+mod voice;
+
+use crate::state::{Route, State};
 use crate::ui::glyph::*;
 use crate::ui::parts::*;
+use crate::ui::slash::SlashMenu;
 use crate::ui::theme::*;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use crate::ui::writing::show_markdown;
+use gpui_kit::component::Disableable as _;
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{
     Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState,
 };
+use gpui_kit::component::speech::SpeechState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+pub use model::chip_words;
+use model_menu::ModelMenu;
 use saihai_core::github::urls_in;
 use saihai_core::model::*;
 use std::ops::Range;
+use std::path::Path;
 
 /// The most items the picker offers at once.
 const OFFERED: usize = 8;
@@ -22,10 +33,14 @@ pub struct Composer {
     channel_id: String,
     input: Entity<TextareaState>,
     refs: Vec<RefSnapshot>,
-    plan_first: bool,
     picker: Option<Picker>,
+    slash: Entity<SlashMenu>,
     sending: bool,
-    _subscriptions: [Subscription; 2],
+    models: ModelMenu,
+    speech: Entity<SpeechState>,
+    /// What was heard so far, as it stands in the text.
+    spoken: Option<String>,
+    _subscriptions: [Subscription; 6],
 }
 
 struct Picker {
@@ -66,6 +81,13 @@ fn without(text: &str, range: Range<usize>) -> (String, usize) {
     (format!("{before}{after}"), before.len())
 }
 
+/// How a file is named in a message: from the repository, if it is in there.
+fn path_words(path: &Path, repo: &Path) -> String {
+    let inside = path.strip_prefix(repo).ok();
+    let path = inside.filter(|p| !p.as_os_str().is_empty()).unwrap_or(path);
+    format!("`{}`", path.display())
+}
+
 impl Composer {
     pub fn new(channel_id: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = State::get(cx)
@@ -79,25 +101,54 @@ impl Composer {
                 .auto_grow(1, 10)
                 .submit_on_enter(true)
         });
+        show_markdown(&input, cx);
         input.update(cx, |input, cx| input.focus(window, cx));
+        let slash = {
+            let id = channel_id.clone();
+            let agent = move |now: &Snapshot| Some((id.clone(), now.channel(&id)?.main_agent));
+            cx.new(|cx| SlashMenu::new(&input, vec![SlashCommand::plan()], agent, window, cx))
+        };
+        let models = ModelMenu::new(window, cx);
+        let speech = cx.new(SpeechState::new);
         let subscriptions = [
             cx.subscribe_in(&input, window, Self::on_input),
-            cx.observe_in(&State::entity(cx), window, |this, _, _, cx| {
+            cx.observe_in(&State::entity(cx), window, |this, _, window, cx| {
                 this.take_over(cx);
+                if this.is_here(cx) {
+                    this.learn_models(window, cx);
+                } else if this.spoken.is_some() {
+                    this.hush(cx);
+                }
                 cx.notify();
             }),
+            cx.subscribe_in(&speech, window, Self::on_speech),
+            cx.observe(&speech, |_, _, cx| cx.notify()),
+            cx.observe(&slash, |_, _, cx| cx.notify()),
+            cx.subscribe_in(models.search(), window, Self::on_model_search),
         ];
         let mut this = Self {
             channel_id,
             input,
             refs: vec![],
-            plan_first: false,
             picker: None,
+            slash,
             sending: false,
+            models,
+            speech,
+            spoken: None,
             _subscriptions: subscriptions,
         };
         this.take_over(cx);
+        this.learn_models(window, cx);
         this
+    }
+
+    fn channel<'a>(&self, cx: &'a App) -> Option<&'a Channel> {
+        State::get(cx).now.channel(&self.channel_id)
+    }
+
+    fn is_here(&self, cx: &App) -> bool {
+        matches!(&State::get(cx).route, Route::Channel(id) if *id == self.channel_id)
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -203,11 +254,7 @@ impl Composer {
     }
 
     fn repo(&self, cx: &App) -> Option<String> {
-        State::get(cx)
-            .now
-            .channel(&self.channel_id)?
-            .repo_slug
-            .clone()
+        self.channel(cx)?.repo_slug.clone()
     }
 
     fn offered(&self, cx: &App) -> Vec<GithubItem> {
@@ -291,17 +338,54 @@ impl Composer {
         cx.notify();
     }
 
+    /// Lets the person choose files, whose paths then stand in the message.
+    /// The agent works on this Mac and reads them itself.
+    fn attach_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker = None;
+        cx.notify();
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let repo = this.channel(cx).map(|channel| channel.repo_path.clone());
+                let repo = repo.unwrap_or_default();
+                let words = paths.iter().map(|path| path_words(path, &repo));
+                let words = words.collect::<Vec<_>>().join(" ");
+                this.input.update(cx, |input, cx| {
+                    let (text, cursor) = (input.value(), input.cursor());
+                    let ahead = text.get(..cursor).unwrap_or_default();
+                    let gap = if ahead.is_empty() || ahead.ends_with(char::is_whitespace) {
+                        ""
+                    } else {
+                        " "
+                    };
+                    input.insert(format!("{gap}{words} "), window, cx);
+                    input.focus(window, cx);
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_string();
         if self.sending || (text.is_empty() && self.refs.is_empty()) {
             return;
         }
         self.sending = true;
+        self.hush(cx);
         self.picker = None;
         let refs = std::mem::take(&mut self.refs);
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        let plan_first = std::mem::take(&mut self.plan_first);
         let (engine, id, this) = (
             State::get(cx).engine.clone(),
             self.channel_id.clone(),
@@ -309,7 +393,7 @@ impl Composer {
         );
         let work = {
             let (text, refs) = (text.clone(), refs.clone());
-            async move { engine.send_message(&id, &text, refs, plan_first).await }
+            async move { engine.send_message(&id, &text, refs).await }
         };
         State::attempt(window, cx, work, move |result, window, cx| {
             this.update(cx, |this, cx| {
@@ -317,7 +401,6 @@ impl Composer {
                 if result.is_err() {
                     // Nothing the person wrote is lost.
                     this.refs = refs;
-                    this.plan_first = plan_first;
                     this.input
                         .update(cx, |input, cx| input.set_value(text, window, cx));
                 }
@@ -384,6 +467,26 @@ impl Composer {
                         cx.listener(move |this, _, window, cx| this.choose(&item, window, cx)),
                     )
             }))
+            .when(
+                self.picker.as_ref().is_some_and(|p| p.typed.is_none()),
+                |list| {
+                    list.child(div().h(px(1.)).mx(px(4.)).my(px(5.)).bg(LINE_CARD))
+                        .child(
+                            row("attach-files", false)
+                                .aria_label("Files on this Mac")
+                                .gap(px(10.))
+                                .h(px(34.))
+                                .px(px(10.))
+                                .child(Glyph::File.draw(TEXT_SUB))
+                                .child("Files on this Mac…")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.attach_files(window, cx)
+                                    }),
+                                ),
+                        )
+                },
+            )
     }
 
     fn chips(&self, cx: &mut Context<Self>) -> Div {
@@ -447,6 +550,7 @@ impl Render for Composer {
             .rounded(px(12.))
             .bg(RAISED)
             .overflow_hidden()
+            .map(|frame| SlashMenu::around(&self.slash, frame, cx))
             // The input would take these keys for itself.
             .when(open, |frame| {
                 frame
@@ -489,27 +593,23 @@ impl Render for Composer {
                     .gap(px(4.))
                     .px(px(8.))
                     .pb(px(8.))
-                    .when(on_github, |bar| {
-                        bar.child(
-                            ghost("pick", "# Issues and PRs")
-                                .aria_expanded(open)
-                                .when(open, |button| button.bg(SELECTED))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_picker(window, cx)
-                                })),
-                        )
-                    })
                     .child(
-                        ghost("plan-first", "Plan first")
-                            .toggled(self.plan_first)
-                            .tooltip("See the plan before anything starts, even for one task")
-                            .text_color(if self.plan_first { TEXT } else { TEXT_SUB })
-                            .when(self.plan_first, |button| button.bg(SELECTED))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.plan_first = !this.plan_first;
-                                this.focus(window, cx);
-                                cx.notify();
-                            })),
+                        icon_button(
+                            "attach",
+                            Glyph::Clip,
+                            "Attach issues, pull requests or files",
+                        )
+                        .aria_expanded(open)
+                        .when(open, |button| button.bg(SELECTED))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if on_github {
+                                    this.toggle_picker(window, cx)
+                                } else {
+                                    this.attach_files(window, cx)
+                                }
+                            },
+                        )),
                     )
                     .child(div().flex_1())
                     .when(busy, |bar| {
@@ -525,15 +625,26 @@ impl Render for Composer {
                             ),
                         )
                     })
+                    .children(self.model_chip(cx))
+                    .child(self.voice_button(cx))
                     .child(
                         Button::new("send")
-                            .primary()
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .color(SEND.into())
+                                    .hover(SEND.alpha(0.85))
+                                    .active(SEND.alpha(0.7))
+                                    .foreground(white()),
+                            )
+                            // The variant alone would only be tinted.
+                            .bg(SEND)
                             .accessibility_label("Send")
                             .tooltip("Send")
-                            .icon(Glyph::Send.kit().size(px(16.)).text_color(ON_ACCENT))
+                            .icon(Glyph::Send.kit().size(px(16.)).text_color(white()))
                             .size(px(32.))
                             .p_0()
-                            .rounded(px(8.))
+                            .ml(px(4.))
+                            .rounded(px(16.))
                             .opacity(if empty { 0.45 } else { 1. })
                             .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
                     ),
@@ -555,6 +666,14 @@ mod tests {
         assert_eq!(at_end("see #42 and"), None);
         assert_eq!(at_end("C#"), None);
         assert_eq!(typed_reference("#4 more", 2), Some(0..2));
+    }
+
+    #[test]
+    fn files_are_named_from_the_repository() {
+        let words = |path: &str| path_words(Path::new(path), Path::new("/code/app"));
+        assert_eq!(words("/code/app/src/a.rs"), "`src/a.rs`");
+        assert_eq!(words("/code/app"), "`/code/app`");
+        assert_eq!(words("/Users/me/a shot.png"), "`/Users/me/a shot.png`");
     }
 
     #[test]

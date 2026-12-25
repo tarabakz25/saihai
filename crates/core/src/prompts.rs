@@ -175,6 +175,9 @@ pub struct Situation<'a> {
     pub plan_first: bool,
 }
 
+/// For a `/plan` with nothing after it.
+pub const PLAN_THIS: &str = "Make a plan for what we talked about, or for what is attached.";
+
 /// What the person wrote, with what the main agent needs to know around it.
 pub fn message_to_main(text: &str, references: &[String], situation: Situation) -> String {
     let mut out = String::new();
@@ -205,6 +208,16 @@ pub fn message_to_main(text: &str, references: &[String], situation: Situation) 
         let _ = writeln!(out, "{reference}\n");
     }
     out.push_str(text);
+    out
+}
+
+/// A command stands alone: before it, or in place of its input, the agent
+/// would take the rest for something else.
+pub fn command(text: &str, references: &[String]) -> String {
+    let mut out = text.trim().to_string();
+    for reference in references {
+        let _ = write!(out, "\n\n{reference}");
+    }
     out
 }
 

@@ -191,9 +191,11 @@ async fn approval_cannot_be_avoided_with_single_tasks() {
     w.quiet().await;
 
     // The person asks for a plan even for one task.
-    w.send_with("And this", vec![], true).await;
+    w.send("/plan And this").await;
+    assert!(has_text(&w.conversation(), "/plan And this"));
     let main = w.main_turn().await;
     assert!(main.prompt.contains("wants to see a plan"));
+    assert!(main.prompt.ends_with("\n\nAnd this"), "{}", main.prompt);
     assert!(main.call("spawn_task", one("d")).await.is_err());
     main.call("propose_plan", plan("e")).await.unwrap();
     main.end();
@@ -201,6 +203,18 @@ async fn approval_cannot_be_avoided_with_single_tasks() {
         s.attention.len() == 1 && s.plans.len() == 3
     })
     .await;
+    // Alone, it is about what was said before.
+    w.send("/plan").await;
+    let main = w.main_turn().await;
+    assert!(main.prompt.contains("wants to see a plan"));
+    assert!(main.prompt.contains("what we talked about"));
+    main.end();
+    // It counts for one request, and not for words that look like it.
+    w.send("/planning is a folder").await;
+    let main = w.main_turn().await;
+    assert!(!main.prompt.contains("wants to see a plan"));
+    assert!(main.prompt.contains("/planning is a folder"));
+    main.end();
     w.quiet().await;
 }
 
@@ -515,4 +529,81 @@ async fn tasks_of_a_removed_channel_end_and_their_work_is_kept() {
     assert_eq!(git(&w.repo, &["status", "--porcelain"]), "");
     drop(turn);
     eventually("the agents to end", || w.alive() == 0).await;
+}
+
+#[tokio::test]
+async fn a_running_main_agent_goes_on_with_another_model() {
+    let mut w = World::new().await;
+    w.send("hello").await;
+    let turn = w.main_turn().await;
+    assert_eq!((&turn.spec.model, &turn.spec.effort), (&None, &None));
+    turn.end();
+    w.quiet().await;
+    w.change_channel(|c| {
+        c.main_model = Some("opus".into());
+        c.main_effort = Some("high".into());
+    })
+    .await;
+    let chosen = (Some("opus".to_string()), Some("high".to_string()));
+    let told = || w.agents.chosen.lock().clone();
+    eventually("the choice", || told() == [chosen.clone()]).await;
+    // Other settings are none of its business.
+    w.change_channel(|c| c.max_agents = 5).await;
+
+    w.restart().await;
+    w.send("again").await;
+    let turn = w.main_turn().await;
+    assert_eq!((turn.spec.model.clone(), turn.spec.effort.clone()), chosen);
+    assert_eq!(w.agents.chosen.lock().len(), 1);
+    turn.end();
+}
+
+#[tokio::test]
+async fn commands_reach_the_agent_as_they_are() {
+    let mut w = World::new().await;
+    w.send("Remember the word plum").await;
+    let main = w.main_turn().await;
+    main.say("Noted.");
+    main.end();
+    // Nobody asked yet, so this could be anything.
+    w.send("/compact").await;
+    w.main_turn().await.end();
+    let (id, agent) = (w.channel.id.clone(), w.channel.main_agent);
+    w.run(|engine| async move { engine.learn_commands(&id, agent).await })
+        .await
+        .unwrap();
+
+    // A task is under way, which a message would mention.
+    w.send("Do it").await;
+    let main = w.main_turn().await;
+    let args = json!({ "title": "Fix", "prompt": "x" });
+    main.call("spawn_task", args).await.unwrap();
+    main.end();
+    let task = w.task_turn("Fix").await;
+    w.send("/tidy the tests").await;
+    let main = w.main_turn().await;
+    assert_eq!(main.prompt, "/tidy the tests");
+    main.say("Tidy.");
+    main.end();
+    w.send("/usr/bin is a path").await;
+    let main = w.main_turn().await;
+    assert!(main.prompt.contains("under way"), "{}", main.prompt);
+    main.end();
+    assert!(!has_text(&w.conversation(), "/tidy finished."));
+
+    // In a new conversation, what came before waits for the next message.
+    w.restart().await;
+    drop(task);
+    w.agents.forget.store(true, Ordering::SeqCst);
+    w.send("/compact").await;
+    let main = w.main_turn().await;
+    assert_eq!(main.prompt, "/compact");
+    main.end();
+    w.until("the notice", |_| {
+        has_text(&w.conversation(), "/compact finished.")
+    })
+    .await;
+    w.send("Which word?").await;
+    let main = w.main_turn().await;
+    assert!(main.prompt.contains("plum") && main.prompt.ends_with("Which word?"));
 }

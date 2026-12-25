@@ -323,7 +323,7 @@ impl Issues {
                                 .items_center()
                                 .gap(px(8.))
                                 .text_color(TEXT_SUB)
-                                .child(who.avatar(20.))
+                                .child(who.avatar(20., cx))
                                 .child(div().min_w_0().truncate().child(format!(
                                     "{} opened this {} ago",
                                     who.name,
@@ -469,9 +469,11 @@ mod tests {
             main_agent: AgentKind::Claude,
             task_agent: AgentKind::Claude,
             main_model: None,
+            main_effort: None,
             task_model: None,
             max_agents: 1,
             plan_approval: PlanApproval::Never,
+            permissions: Permissions::Auto,
             auto_pr: true,
             created_at: 0,
         }

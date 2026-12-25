@@ -9,18 +9,26 @@ use crate::{git, shell};
 use anyhow::{Context as _, Result, bail};
 use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 const API: &str = "https://api.github.com";
 /// Lines of a failed job's log worth showing to a person or an agent.
 const LOG_LINES: usize = 60;
+/// How far back notifications are read, and how many pages of 50 at most.
+const NOTIFICATION_DAYS: i64 = 14;
+const NOTIFICATION_PAGES: usize = 4;
+/// A picture larger than this is no avatar.
+const FACE_LIMIT: usize = 2 * 1024 * 1024;
 
 pub struct Github {
     http: reqwest::Client,
     api: String,
     token: String,
     store: Arc<crate::store::Store>,
+    /// Where the pictures of the people seen so far are, by login.
+    faces: parking_lot::Mutex<HashMap<String, String>>,
 }
 
 /// A GET that either brought something new or confirmed the stored copy.
@@ -81,6 +89,7 @@ impl Github {
             api,
             token,
             store,
+            faces: Default::default(),
         })
     }
 
@@ -107,10 +116,7 @@ impl Github {
         if response.status() == StatusCode::NOT_MODIFIED
             && let Some((_, body)) = cached
         {
-            return Ok(Fetched {
-                body: serde_json::from_str(&body)?,
-                next,
-            });
+            return self.fetched(&body, next);
         }
         let etag = response
             .headers()
@@ -121,10 +127,13 @@ impl Github {
         if let Some(etag) = etag {
             self.store.cache(url, &etag, &body)?;
         }
-        Ok(Fetched {
-            body: serde_json::from_str(&body)?,
-            next,
-        })
+        self.fetched(&body, next)
+    }
+
+    fn fetched(&self, body: &str, next: Option<String>) -> Result<Fetched> {
+        let body = serde_json::from_str(body)?;
+        find_faces(&body, &mut self.faces.lock());
+        Ok(Fetched { body, next })
     }
 
     async fn get(&self, path: &str) -> Result<Value> {
@@ -147,6 +156,74 @@ impl Github {
 
     pub async fn viewer(&self) -> Result<String> {
         Ok(text(&self.get("/user").await?["login"]))
+    }
+
+    /// What happened lately, read or not, the latest first.
+    pub async fn notifications(&self) -> Result<Vec<Notification>> {
+        // Whole days keep the address, and with it the stored copy, the same.
+        let today = chrono::Utc::now().date_naive();
+        let since = today - chrono::Duration::days(NOTIFICATION_DAYS);
+        let mut url = Some(self.url(&format!(
+            "/notifications?all=true&since={since}T00:00:00Z&per_page=50"
+        )));
+        let mut found = Vec::new();
+        for _ in 0..NOTIFICATION_PAGES {
+            let Some(page) = url.take() else { break };
+            let fetched = self.get_url(&page).await?;
+            found.extend(list(&fetched.body).iter().map(parse_notification));
+            url = fetched.next;
+        }
+        found.sort_by_key(|n| std::cmp::Reverse(n.updated_at));
+        // A page can move on while the next one is read.
+        let mut seen = std::collections::HashSet::new();
+        found.retain(|n| seen.insert(n.id.clone()));
+        Ok(found)
+    }
+
+    pub async fn mark_notification_read(&self, id: &str) -> Result<()> {
+        let path = format!("/notifications/threads/{id}");
+        self.send(Method::PATCH, &path, json!({})).await?;
+        Ok(())
+    }
+
+    /// Open pull requests, in any repository, that wait for the viewer.
+    pub async fn review_requests(&self) -> Result<Vec<GithubItem>> {
+        let mut url = reqwest::Url::parse(&self.url("/search/issues"))?;
+        url.query_pairs_mut()
+            .append_pair("q", "is:open is:pr review-requested:@me archived:false")
+            .append_pair("sort", "updated")
+            .append_pair("per_page", "50");
+        let body = self.get_url(url.as_str()).await?.body;
+        let found = list(&body["items"]).iter().filter_map(|raw| {
+            let (_, repo) = raw["repository_url"].as_str()?.split_once("/repos/")?;
+            Some(parse_item(repo, raw))
+        });
+        Ok(found.collect())
+    }
+
+    /// The picture of a person or an app.
+    pub async fn face(&self, login: &str) -> Result<Vec<u8>> {
+        let known = self.faces.lock().get(login).cloned();
+        let address = match known {
+            Some(address) => address,
+            None => {
+                let mut url = reqwest::Url::parse(&self.url("/users"))?;
+                if let Ok(mut path) = url.path_segments_mut() {
+                    path.push(login);
+                }
+                text(&self.get_url(url.as_str()).await?.body["avatar_url"])
+            }
+        };
+        let mut url = reqwest::Url::parse(&address).context("GitHub named no picture")?;
+        url.query_pairs_mut().append_pair("s", "96");
+        // Pictures are public, so the token stays here.
+        let response = self.http.get(url).send().await?.error_for_status()?;
+        let picture = response.bytes().await?;
+        anyhow::ensure!(
+            !picture.is_empty() && picture.len() <= FACE_LIMIT,
+            "that is no picture"
+        );
+        Ok(picture.to_vec())
     }
 
     /// Brings the mirror of one repository up to date. The first time only
@@ -303,7 +380,10 @@ impl Github {
             additions: raw["additions"].as_u64().unwrap_or(0),
             deletions: raw["deletions"].as_u64().unwrap_or(0),
             mergeable: raw["mergeable"].as_bool(),
+            behind: raw["mergeable_state"] == "behind",
             review: review_state(&reviews),
+            reviews: reviews.iter().filter_map(parse_review).collect(),
+            requested: requested(&raw),
             files: files?
                 .iter()
                 .map(|f| FileDiff {
@@ -319,6 +399,44 @@ impl Github {
         };
         self.store.save_pull_detail(&detail)?;
         Ok(detail)
+    }
+
+    /// People who can be asked to review in a repository.
+    pub async fn people(&self, repo: &str) -> Result<Vec<String>> {
+        let found = self.get_all(&format!("/repos/{repo}/assignees")).await?;
+        Ok(found.iter().map(|person| text(&person["login"])).collect())
+    }
+
+    pub async fn labels(&self, repo: &str) -> Result<Vec<Label>> {
+        let found = self.get_all(&format!("/repos/{repo}/labels")).await?;
+        Ok(found.iter().map(parse_label).collect())
+    }
+
+    /// Asks somebody to review a pull request, or takes that back.
+    pub async fn ask_review(&self, repo: &str, number: u64, who: &str, ask: bool) -> Result<()> {
+        let method = if ask { Method::POST } else { Method::DELETE };
+        let path = format!("/repos/{repo}/pulls/{number}/requested_reviewers");
+        self.send(method, &path, json!({ "reviewers": [who] }))
+            .await?;
+        Ok(())
+    }
+
+    /// Puts a label on an issue or pull request, or takes it off.
+    pub async fn set_label(&self, repo: &str, number: u64, name: &str, on: bool) -> Result<()> {
+        let path = format!("/repos/{repo}/issues/{number}/labels");
+        if on {
+            self.send(Method::POST, &path, json!({ "labels": [name] }))
+                .await?;
+            return Ok(());
+        }
+        // A name may hold spaces and slashes.
+        let mut url = reqwest::Url::parse(&self.url(&path))?;
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.push(name);
+        }
+        let path = url.as_str().strip_prefix(&self.api).unwrap_or_default();
+        self.send(Method::DELETE, path, json!({})).await?;
+        Ok(())
     }
 
     async fn failure_log(&self, repo: &str, check: &Check) -> Option<String> {
@@ -549,17 +667,99 @@ fn parse_item(repo: &str, raw: &Value) -> GithubItem {
             .iter()
             .map(|a| text(&a["login"]))
             .collect(),
-        labels: list(&raw["labels"])
-            .iter()
-            .map(|l| Label {
-                name: text(&l["name"]),
-                color: text(&l["color"]),
-            })
-            .collect(),
+        labels: list(&raw["labels"]).iter().map(parse_label).collect(),
         created_at: time(&raw["created_at"]),
         updated_at: time(&raw["updated_at"]),
         draft: raw["draft"].as_bool().unwrap_or(false),
         ci: CiState::None,
+    }
+}
+
+fn parse_label(raw: &Value) -> Label {
+    Label {
+        name: text(&raw["name"]),
+        color: text(&raw["color"]),
+    }
+}
+
+fn parse_review(raw: &Value) -> Option<Review> {
+    let verdict = match raw["state"].as_str()? {
+        "APPROVED" => Verdict::Approved,
+        "CHANGES_REQUESTED" => Verdict::ChangesRequested,
+        "COMMENTED" => Verdict::Commented,
+        "DISMISSED" => Verdict::Dismissed,
+        // Not handed in yet.
+        _ => return None,
+    };
+    let Comment {
+        id,
+        author,
+        created_at,
+        ..
+    } = parse_comment(raw, "review");
+    Some(Review {
+        id,
+        author,
+        verdict,
+        created_at,
+    })
+}
+
+fn requested(raw: &Value) -> Vec<String> {
+    let people = list(&raw["requested_reviewers"]).iter();
+    let teams = list(&raw["requested_teams"]).iter();
+    people
+        .map(|person| text(&person["login"]))
+        .chain(teams.map(|team| format!("@{}", text(&team["name"]))))
+        .collect()
+}
+
+fn parse_notification(raw: &Value) -> Notification {
+    let subject = &raw["subject"];
+    let kind = text(&subject["type"]);
+    let repo = text(&raw["repository"]["full_name"]);
+    let last = subject["url"]
+        .as_str()
+        .and_then(|url| url.rsplit('/').next());
+    let numbered = matches!(kind.as_str(), "PullRequest" | "Issue");
+    let number = last.filter(|_| numbered).and_then(|last| last.parse().ok());
+    let page = match (kind.as_str(), number, last) {
+        ("PullRequest", Some(number), _) => format!("/pull/{number}"),
+        ("Issue", Some(number), _) => format!("/issues/{number}"),
+        ("Commit", _, Some(sha)) => format!("/commit/{sha}"),
+        ("CheckSuite" | "WorkflowRun", ..) => "/actions".into(),
+        ("Release", ..) => "/releases".into(),
+        ("Discussion", ..) => "/discussions".into(),
+        _ => String::new(),
+    };
+    Notification {
+        id: text(&raw["id"]),
+        url: format!("https://github.com/{repo}{page}"),
+        repo,
+        subject: kind,
+        title: text(&subject["title"]),
+        number,
+        reason: text(&raw["reason"]),
+        updated_at: time(&raw["updated_at"]),
+        unread: raw["unread"].as_bool().unwrap_or(false),
+    }
+}
+
+/// Notes the picture of everyone who is mentioned anywhere in an answer.
+fn find_faces(value: &Value, faces: &mut HashMap<String, String>) {
+    match value {
+        Value::Array(entries) => entries.iter().for_each(|entry| find_faces(entry, faces)),
+        Value::Object(fields) => {
+            if let (Some(login), Some(url)) = (
+                fields.get("login").and_then(Value::as_str),
+                fields.get("avatar_url").and_then(Value::as_str),
+            ) && faces.get(login).is_none_or(|known| known != url)
+            {
+                faces.insert(login.into(), url.into());
+            }
+            fields.values().for_each(|entry| find_faces(entry, faces));
+        }
+        _ => {}
     }
 }
 
@@ -705,6 +905,43 @@ mod tests {
     }
 
     #[test]
+    fn a_notification_leads_to_its_page() {
+        let read = |kind: &str, url: Value| {
+            parse_notification(&json!({
+                "id": "1", "unread": true, "reason": "mention",
+                "updated_at": "2026-12-25T00:00:00Z",
+                "repository": { "full_name": "me/app" },
+                "subject": { "type": kind, "title": "T", "url": url },
+            }))
+        };
+        let api = "https://api.github.com/repos/me/app";
+        let pull = read("PullRequest", json!(format!("{api}/pulls/7")));
+        assert_eq!(pull.url, "https://github.com/me/app/pull/7");
+        assert_eq!(
+            (pull.number, pull.kind()),
+            (Some(7), Some(ItemKind::PullRequest))
+        );
+        let issue = read("Issue", json!(format!("{api}/issues/8")));
+        assert_eq!(issue.url, "https://github.com/me/app/issues/8");
+        // The number of a release is its own, not that of an issue.
+        let release = read("Release", json!(format!("{api}/releases/9")));
+        assert_eq!((release.number, release.kind()), (None, None));
+        let checks = read("CheckSuite", Value::Null);
+        assert_eq!(checks.url, "https://github.com/me/app/actions");
+    }
+
+    #[test]
+    fn notes_every_face_in_an_answer() {
+        let person =
+            |login: &str| json!({ "login": login, "avatar_url": format!("https://x/{login}") });
+        let mut faces = HashMap::new();
+        let answer = json!([{ "user": person("a"), "assignees": [person("b[bot]")] }]);
+        find_faces(&answer, &mut faces);
+        assert_eq!(faces["a"], "https://x/a");
+        assert_eq!(faces["b[bot]"], "https://x/b[bot]");
+    }
+
+    #[test]
     fn waits_for_every_check_before_failing() {
         let check = |state| Check {
             id: 1,
@@ -733,6 +970,58 @@ mod tests {
         assert_eq!(
             failure_lines(log),
             "assertion failed\nProcess completed with exit code 101."
+        );
+    }
+
+    #[test]
+    fn reviewers_stand_where_they_last_said() {
+        let review = |id: u64, who: &str, state: &str| {
+            json!({ "id": id, "user": { "login": who }, "state": state,
+                    "submitted_at": "2026-12-25T00:00:00Z" })
+        };
+        let reviews = [
+            review(1, "ann", "CHANGES_REQUESTED"),
+            review(2, "bob", "COMMENTED"),
+            review(3, "ann", "APPROVED"),
+            review(4, "ann", "COMMENTED"),
+            review(5, "me", "COMMENTED"),
+            review(6, "cat", "CHANGES_REQUESTED"),
+            review(7, "me", "PENDING"),
+        ];
+        let raw = json!({
+            "requested_reviewers": [{ "login": "cat" }, { "login": "dan" }],
+            "requested_teams": [{ "name": "core" }],
+        });
+        let reviews: Vec<Review> = reviews.iter().filter_map(parse_review).collect();
+        assert_eq!(reviews.len(), 6);
+        assert_eq!(reviews[0].id, "review-1");
+        let detail = PullDetail {
+            repo: "me/app".into(),
+            number: 1,
+            head_ref: String::new(),
+            head_sha: String::new(),
+            base_ref: String::new(),
+            additions: 0,
+            deletions: 0,
+            mergeable: None,
+            behind: false,
+            review: String::new(),
+            reviews,
+            requested: requested(&raw),
+            files: vec![],
+            checks: vec![],
+            comments: vec![],
+            synced_at: 0,
+        };
+        assert_eq!(
+            detail.reviewers("me"),
+            [
+                ("ann", Verdict::Approved),
+                ("bob", Verdict::Commented),
+                ("cat", Verdict::Waiting),
+                ("dan", Verdict::Waiting),
+                ("@core", Verdict::Waiting),
+            ]
         );
     }
 

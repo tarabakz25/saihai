@@ -317,7 +317,7 @@ pub fn arrange(now: &Snapshot, wish: &Wish) -> Arranged {
     for (at, item) in now.items.iter().enumerate() {
         let place = tasks.get(&(item.repo.as_str(), item.number)).copied();
         let task = place.map(|place| &now.tasks[place]);
-        if !wish.takes(item, task) {
+        if !now.follows(&item.repo) || !wish.takes(item, task) {
             continue;
         }
         for (tab, count) in tabs.iter().zip(&mut counts) {
@@ -478,6 +478,27 @@ pub mod tests {
         }
     }
 
+    /// A channel for `me/<id>`.
+    pub fn channel(id: &str) -> Channel {
+        Channel {
+            id: id.into(),
+            name: id.into(),
+            repo_path: "/app".into(),
+            repo_slug: Some(format!("me/{id}")),
+            base_branch: "main".into(),
+            main_agent: AgentKind::Claude,
+            task_agent: AgentKind::Codex,
+            main_model: None,
+            main_effort: None,
+            task_model: None,
+            max_agents: 3,
+            plan_approval: PlanApproval::Multiple,
+            permissions: Permissions::Auto,
+            auto_pr: true,
+            created_at: 0,
+        }
+    }
+
     pub fn task(id: &str, status: TaskStatus) -> Task {
         Task {
             id: id.into(),
@@ -531,6 +552,7 @@ pub mod tests {
         items.push(item("me/web", 9, ItemKind::Issue));
         items.push(item("me/app", 5, ItemKind::PullRequest));
         Snapshot {
+            channels: vec![channel("app"), channel("web")],
             items: Arc::new(items),
             tasks: vec![task("t", TaskStatus::Running)],
             links: vec![link("t", "me/app", 3, LinkRelation::Source)],

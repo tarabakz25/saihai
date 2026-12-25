@@ -61,7 +61,7 @@ pub struct Who {
 
 enum Face {
     Agent(AgentKind),
-    Person { initial: String, color: Color },
+    Person { login: String, color: Color },
 }
 
 impl Who {
@@ -73,14 +73,16 @@ impl Who {
     }
 
     pub fn person(login: &str, viewer: Option<&str>) -> Self {
-        let initial = login.chars().take(1).flat_map(char::to_uppercase).collect();
         let (name, color) = match viewer == Some(login) {
             true => ("You", ACCENT),
             false => (login, BLUE),
         };
         Self {
             name: name.into(),
-            face: Face::Person { initial, color },
+            face: Face::Person {
+                login: login.into(),
+                color,
+            },
         }
     }
 
@@ -101,7 +103,8 @@ impl Who {
         Some(who)
     }
 
-    pub fn avatar(&self, size: f32) -> Div {
+    /// The picture GitHub has of them, or the first letter until it is here.
+    pub fn avatar(&self, size: f32, cx: &App) -> Div {
         let round = div()
             .size(px(size))
             .flex_none()
@@ -111,15 +114,38 @@ impl Who {
             .justify_center();
         match &self.face {
             Face::Agent(agent) => round.child(agent_logo(*agent, size * 0.85)),
-            Face::Person { initial, color } => round
-                .bg(*color)
-                .text_color(ON_ACCENT)
-                .text_size(px(9.))
-                .line_height(relative(1.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(initial.clone()),
+            Face::Person { login, color } => {
+                let (first, color) = (initial(login), *color);
+                let letter = move || {
+                    div()
+                        .size_full()
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(color)
+                        .text_color(ON_ACCENT)
+                        .text_size(px(9.))
+                        .line_height(relative(1.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(first.clone())
+                };
+                match State::get(cx).engine.face(login) {
+                    Some(picture) => round.child(
+                        img(picture)
+                            .size(px(size))
+                            .rounded_full()
+                            .with_fallback(move || letter().into_any_element()),
+                    ),
+                    None => round.child(letter()),
+                }
+            }
         }
     }
+}
+
+fn initial(login: &str) -> String {
+    login.chars().take(1).flat_map(char::to_uppercase).collect()
 }
 
 /// How an item's state is drawn at the head of its row.

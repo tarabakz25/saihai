@@ -5,6 +5,7 @@ mod acp;
 mod decisions;
 mod flow;
 mod hub;
+mod inbox;
 mod mcp;
 mod pull_requests;
 mod restart;

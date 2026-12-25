@@ -39,6 +39,9 @@ impl Inbox {
 
     pub(super) fn mark_read(&mut self, id: String, cx: &mut Context<Self>) {
         let state = State::get(cx);
+        if self.tab == Tab::Github {
+            return self.mark_notification_read(id, cx);
+        }
         if !state
             .now
             .reports
@@ -57,12 +60,14 @@ impl Inbox {
         .detach();
     }
 
-    /// Marks the open report as read once it has been open for a moment.
+    /// Marks the open entry as read once it has been open for a moment.
     pub(super) fn start_reading(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.reading = None;
-        let (Tab::Updates, Some(id)) = (self.tab, self.updates.id.clone()) else {
-            return;
+        let id = match self.tab {
+            Tab::NeedsYou => None,
+            Tab::Updates | Tab::Github => self.selected().map(str::to_string),
         };
+        let Some(id) = id else { return };
         self.reading = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(READING).await;
             let _ = this.update(cx, |this, cx| this.mark_read(id, cx));
@@ -71,6 +76,9 @@ impl Inbox {
 
     /// E: done with this report, on to the next unread one.
     pub(super) fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab == Tab::Github {
+            return self.finish_notification(window, cx);
+        }
         let (Tab::Updates, Some(id)) = (self.tab, self.updates.id.clone()) else {
             return;
         };

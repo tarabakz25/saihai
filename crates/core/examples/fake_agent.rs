@@ -13,14 +13,16 @@
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Diff, InitializeRequest,
-    InitializeResponse, McpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
-    PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
-    SessionId, SessionNotification, SessionResumeCapabilities, SessionSystemPromptCapabilities,
-    SessionUpdate, SetSessionModeRequest, SetSessionModeResponse, StopReason, TextContent,
-    ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
-    UsageUpdate,
+    AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, CancelNotification, ContentBlock,
+    ContentChunk, Diff, InitializeRequest, InitializeResponse, McpServer, NewSessionRequest,
+    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, ResumeSessionRequest,
+    ResumeSessionResponse, SessionCapabilities, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOption, SessionId, SessionNotification,
+    SessionResumeCapabilities, SessionSystemPromptCapabilities, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
+    SetSessionModeResponse, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use agent_client_protocol::{Agent, Client, Stdio};
 use serde_json::{Value, json};
@@ -52,6 +54,10 @@ struct Session {
     url: String,
     authorization: String,
     mode: Mutex<String>,
+    /// The task may change no files.
+    research: bool,
+    model: Mutex<String>,
+    effort: Mutex<String>,
     used: Mutex<u64>,
     /// Changes whenever the turn is to end.
     cancelled: watch::Sender<u64>,
@@ -59,13 +65,22 @@ struct Session {
 
 type Sessions = Arc<Mutex<HashMap<SessionId, Arc<Session>>>>;
 
-fn open(sessions: &Sessions, id: SessionId, cwd: PathBuf, servers: Vec<McpServer>) {
+fn open(
+    sessions: &Sessions,
+    id: SessionId,
+    cwd: PathBuf,
+    servers: Vec<McpServer>,
+    instructions: String,
+) {
     let mut session = Session {
         id: id.clone(),
         cwd,
         url: String::new(),
         authorization: String::new(),
         mode: Mutex::default(),
+        research: instructions.contains("This task is research"),
+        model: Mutex::new("default".into()),
+        effort: Mutex::new("default".into()),
         used: Mutex::default(),
         cancelled: watch::Sender::new(0),
     };
@@ -82,11 +97,45 @@ fn open(sessions: &Sessions, id: SessionId, cwd: PathBuf, servers: Vec<McpServer
     sessions.lock().unwrap().insert(id, Arc::new(session));
 }
 
+impl Session {
+    /// Only the larger models can be told how hard to think.
+    fn options(&self) -> Vec<SessionConfigOption> {
+        let offer = |value: &'static str, name: &str, about: &str| {
+            SessionConfigSelectOption::new(value, name).description(about.to_string())
+        };
+        let model = self.model.lock().unwrap().clone();
+        let models = vec![
+            offer("default", "Default (recommended)", "Large"),
+            offer("large", "Large", "For complex work"),
+            offer("small", "Small", "For quick answers"),
+        ];
+        let mut options = vec![
+            SessionConfigOption::select("model", "Model", model.clone(), models)
+                .category(SessionConfigOptionCategory::Model),
+        ];
+        if model != "small" {
+            let efforts = vec![
+                offer("default", "Default", ""),
+                offer("low", "Low", ""),
+                offer("high", "High", ""),
+                offer("ultra", "Ultra", ""),
+            ];
+            let effort = self.effort.lock().unwrap().clone();
+            options.push(
+                SessionConfigOption::select("effort", "Effort", effort, efforts)
+                    .category(SessionConfigOptionCategory::ThoughtLevel),
+            );
+        }
+        options
+    }
+}
+
 #[tokio::main]
 async fn main() -> agent_client_protocol::Result<()> {
     let sessions = Sessions::default();
     let find = |sessions: &Sessions, id: &SessionId| sessions.lock().unwrap().get(id).cloned();
-    let [fresh, resumed, moded, prompted, cancelled] = std::array::from_fn(|_| sessions.clone());
+    let [fresh, resumed, moded, chosen, prompted, cancelled] =
+        std::array::from_fn(|_| sessions.clone());
     Agent
         .v1()
         .name("fake-agent")
@@ -103,33 +152,62 @@ async fn main() -> agent_client_protocol::Result<()> {
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: NewSessionRequest, responder, _cx| {
+            async move |request: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
                 // Tests look for the process by its number.
                 let id = format!("fake-{}-{}", std::process::id(), uuid::Uuid::new_v4());
                 let id = SessionId::new(id);
-                open(&fresh, id.clone(), request.cwd, request.mcp_servers);
-                responder.respond(NewSessionResponse::new(id))
+                let told = format!("{:?}", request.system_prompt);
+                open(&fresh, id.clone(), request.cwd, request.mcp_servers, told);
+                let options = find(&fresh, &id).map(|session| session.options());
+                responder.respond(NewSessionResponse::new(id.clone()).config_options(options))?;
+                let commands = vec![
+                    AvailableCommand::new("tidy", "Tidies up (user)"),
+                    AvailableCommand::new("compact", "Shortens the conversation"),
+                ];
+                let update = AvailableCommandsUpdate::new(commands);
+                let update = SessionUpdate::AvailableCommandsUpdate(update);
+                cx.send_notification(SessionNotification::new(id, update))
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async move |request: ResumeSessionRequest, responder, _cx| {
-                open(
-                    &resumed,
-                    request.session_id,
-                    request.cwd,
-                    request.mcp_servers,
-                );
-                responder.respond(ResumeSessionResponse::new())
+                let id = request.session_id;
+                let told = format!("{:?}", request.system_prompt);
+                open(&resumed, id.clone(), request.cwd, request.mcp_servers, told);
+                let options = find(&resumed, &id).map(|session| session.options());
+                responder.respond(ResumeSessionResponse::new().config_options(options))
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async move |request: SetSessionModeRequest, responder, _cx| {
+                let refused = std::env::var("SAIHAI_FAKE_REFUSES").ok();
+                if refused == Some(request.mode_id.to_string()) {
+                    return responder
+                        .respond_with_error(agent_client_protocol::Error::invalid_params());
+                }
                 if let Some(session) = find(&moded, &request.session_id) {
                     *session.mode.lock().unwrap() = request.mode_id.to_string();
                 }
                 responder.respond(SetSessionModeResponse::new())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: SetSessionConfigOptionRequest, responder, _cx| {
+                let mut options = vec![];
+                if let Some(session) = find(&chosen, &request.session_id)
+                    && let SessionConfigOptionValue::ValueId { value } = request.value
+                {
+                    let place = match request.config_id.to_string().as_str() {
+                        "model" => &session.model,
+                        _ => &session.effort,
+                    };
+                    *place.lock().unwrap() = value.to_string();
+                    options = session.options();
+                }
+                responder.respond(SetSessionConfigOptionResponse::new(options))
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -193,6 +271,14 @@ async fn pause(times: u32) {
 
 impl Turn {
     async fn run(&self, text: &str) -> Result<(), Failure> {
+        if text == "mode" {
+            let mode = self.session.mode.lock().unwrap().clone();
+            return self.say(&mode).await;
+        }
+        // Like the real one, it says nothing about it.
+        if text.starts_with("/compact") {
+            return Ok(());
+        }
         self.update(SessionUpdate::AgentThoughtChunk(chunk("…")))?;
         pause(10).await;
         let tools = self.rpc("tools/list", json!({})).await?;
@@ -303,10 +389,7 @@ impl Turn {
 
     async fn as_task(&self, text: &str) -> Result<(), Failure> {
         let answered = text.contains("The person answers:");
-        let research = matches!(
-            self.session.mode.lock().unwrap().as_str(),
-            "default" | "read-only"
-        );
+        let research = self.session.research;
         self.say("まず、関係するファイルを読みます。").await?;
         let readme = self.session.cwd.join("README.md");
         let known = std::fs::read_to_string(&readme).unwrap_or_default();

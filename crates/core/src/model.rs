@@ -68,6 +68,22 @@ impl PlanApproval {
 }
 
 text_enum! {
+    /// How freely the coding agents of a channel work.
+    #[derive(Default)]
+    Permissions { #[default] Auto => "auto", Bypass => "bypass", Ask => "ask" }
+}
+
+impl Permissions {
+    pub fn label(self) -> &'static str {
+        match self {
+            Permissions::Auto => "Auto",
+            Permissions::Bypass => "Bypass",
+            Permissions::Ask => "Ask me",
+        }
+    }
+}
+
+text_enum! {
     TaskStatus {
         Pending => "pending",
         Running => "running",
@@ -141,12 +157,86 @@ pub struct Channel {
     pub main_agent: AgentKind,
     pub task_agent: AgentKind,
     pub main_model: Option<String>,
+    /// How hard the main agent thinks. `None` leaves it to the agent.
+    #[serde(default)]
+    pub main_effort: Option<String>,
     pub task_model: Option<String>,
     pub max_agents: u32,
     pub plan_approval: PlanApproval,
+    #[serde(default)]
+    pub permissions: Permissions,
     /// Push finished branches and open pull requests without asking.
     pub auto_pr: bool,
     pub created_at: Millis,
+}
+
+/// One model, or one level of effort, that an agent offers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Offer {
+    pub value: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// The levels of effort of one model, lowest first. Empty when it has none.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Efforts {
+    pub offers: Vec<Offer>,
+    /// The one used when nobody chose.
+    pub usual: String,
+}
+
+/// What an agent lets the person choose, as it said itself.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentOptions {
+    pub models: Vec<Offer>,
+    /// The model used when nobody chose.
+    pub usual: String,
+    /// By model, for those that were asked about.
+    pub efforts: HashMap<String, Efforts>,
+}
+
+/// What each agent can be told in each channel.
+pub type Commands = HashMap<(String, AgentKind), Arc<Vec<SlashCommand>>>;
+
+/// Something an agent does when a message starts with its name.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SlashCommand {
+    /// As it is written: `/compact`, or `$name` for a skill of Codex.
+    pub name: String,
+    pub description: String,
+    /// What may follow the name.
+    #[serde(default)]
+    pub hint: String,
+    /// It is a skill, and not a command of the agent itself.
+    #[serde(default)]
+    pub skill: bool,
+}
+
+impl SlashCommand {
+    /// The app's own, for main agents: see a plan before anything starts,
+    /// even for one task.
+    pub fn plan() -> Self {
+        Self {
+            name: "/plan".into(),
+            description: "See a plan before anything starts, even for one task".into(),
+            hint: "<request>".into(),
+            skill: false,
+        }
+    }
+}
+
+/// What stands after `/plan`, if a message starts with it.
+pub fn plan_request(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix("/plan")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// The first word of a message, if it could name a command.
+pub fn command_word(text: &str) -> Option<&str> {
+    let word = text.split_whitespace().next()?;
+    word.starts_with(['/', '$']).then_some(word)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -308,6 +398,49 @@ impl GithubItem {
     }
 }
 
+/// One entry of the person's notifications on GitHub.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Notification {
+    pub id: String,
+    pub repo: String,
+    /// `PullRequest`, `Issue`, `CheckSuite`, … as GitHub names them.
+    pub subject: String,
+    pub title: String,
+    /// Of the issue or pull request it is about.
+    pub number: Option<u64>,
+    /// `mention`, `review_requested`, … as GitHub names them.
+    pub reason: String,
+    /// Where to read it in the browser.
+    pub url: String,
+    pub updated_at: Millis,
+    pub unread: bool,
+}
+
+impl Notification {
+    /// What it is about, when that is an issue or a pull request.
+    pub fn kind(&self) -> Option<ItemKind> {
+        match self.subject.as_str() {
+            "PullRequest" => Some(ItemKind::PullRequest),
+            "Issue" => Some(ItemKind::Issue),
+            _ => None,
+        }
+    }
+}
+
+/// What GitHub wants the person to see, across all repositories.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GithubInbox {
+    /// The latest first.
+    pub notifications: Vec<Notification>,
+    /// Open pull requests that wait for the person's review.
+    pub review_requests: Vec<GithubItem>,
+    /// Whether it was ever read. Until then nothing in it is news.
+    pub read: bool,
+    /// Why the last attempt to read it failed.
+    #[serde(skip)]
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskLink {
     pub task_id: String,
@@ -360,11 +493,63 @@ pub struct PullDetail {
     pub deletions: u64,
     /// `None` while GitHub is still working it out.
     pub mergeable: Option<bool>,
+    /// The base branch has commits this one must take in first.
+    #[serde(default)]
+    pub behind: bool,
     pub review: String,
+    /// What reviewers said, the oldest first.
+    #[serde(default)]
+    pub reviews: Vec<Review>,
+    /// People, and teams as `@name`, whose review is still waited for.
+    #[serde(default)]
+    pub requested: Vec<String>,
     pub files: Vec<FileDiff>,
     pub checks: Vec<Check>,
     pub comments: Vec<Comment>,
     pub synced_at: Millis,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Approved,
+    ChangesRequested,
+    Commented,
+    /// Taken back by somebody who may do so.
+    Dismissed,
+    /// Asked for, and not given yet.
+    Waiting,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Review {
+    /// The same as the id of the comment that came with it, if one did.
+    pub id: String,
+    pub author: String,
+    pub verdict: Verdict,
+    pub created_at: Millis,
+}
+
+impl PullDetail {
+    /// Everyone who reviewed or is asked to, with where they stand now.
+    pub fn reviewers(&self, pull_author: &str) -> Vec<(&str, Verdict)> {
+        let mut found: Vec<(&str, Verdict)> = Vec::new();
+        for review in self.reviews.iter().filter(|r| r.author != pull_author) {
+            match found.iter_mut().find(|(who, _)| *who == review.author) {
+                // A later remark takes back neither a yes nor a no.
+                Some(_) if review.verdict == Verdict::Commented => {}
+                Some((_, verdict)) => *verdict = review.verdict,
+                None => found.push((&review.author, review.verdict)),
+            }
+        }
+        for who in &self.requested {
+            match found.iter_mut().find(|(known, _)| known == who) {
+                Some((_, verdict)) => *verdict = Verdict::Waiting,
+                None => found.push((who, Verdict::Waiting)),
+            }
+        }
+        found
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -558,6 +743,10 @@ pub struct Snapshot {
     pub live: HashMap<String, Live>,
     /// Pull requests by task that nothing is holding back any more.
     pub reviews: Vec<String>,
+    pub github: Arc<GithubInbox>,
+    pub options: HashMap<AgentKind, AgentOptions>,
+    /// By channel and agent: skills belong to a repository.
+    pub commands: Commands,
     pub tools: Tools,
     pub viewer: Option<String>,
 }
@@ -571,10 +760,22 @@ impl Snapshot {
         self.tasks.iter().find(|t| t.id == id)
     }
 
+    /// What an agent can be told with a `/` in a channel, once that is known.
+    pub fn commands(&self, channel_id: &str, agent: AgentKind) -> Option<&Arc<Vec<SlashCommand>>> {
+        self.commands.get(&(channel_id.to_string(), agent))
+    }
+
     pub fn main_session(&self, channel_id: &str) -> Option<&Session> {
         self.sessions
             .iter()
             .rfind(|s| s.channel_id == channel_id && s.task_id.is_none())
+    }
+
+    /// Whether a channel is about this repository. Pull requests elsewhere are
+    /// only read when somebody asks for a review.
+    pub fn follows(&self, repo: &str) -> bool {
+        let mut repos = self.channels.iter().map(|c| c.repo_slug.as_deref());
+        repos.any(|known| known == Some(repo))
     }
 
     pub fn item(&self, repo: &str, number: u64) -> Option<&GithubItem> {

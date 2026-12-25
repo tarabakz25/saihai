@@ -4,4 +4,6 @@ pub mod diff;
 pub mod glyph;
 pub mod log;
 pub mod parts;
+pub mod slash;
 pub mod theme;
+pub mod writing;

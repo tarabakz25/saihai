@@ -1,6 +1,7 @@
 //! A box to comment on a pull request, or on one line of it.
 
 use super::*;
+use crate::ui::writing::show_markdown;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
@@ -48,6 +49,7 @@ impl CommentBox {
                 .auto_grow(1, 8)
                 .placeholder(hint(&place))
         });
+        show_markdown(&input, cx);
         cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter {
                 secondary: true, ..
@@ -122,10 +124,11 @@ impl Render for CommentBox {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let agent = listener(&State::get(cx).now, &self.repo, self.number);
         let blank = self.input.read(cx).value().trim().is_empty();
+        // Under a line of code there is less room than under the page.
+        let wide = self.place.is_none();
         div()
             .w_full()
             .flex()
-            .flex_col()
             .gap(px(4.))
             .p(px(6.))
             .rounded(px(10.))
@@ -141,15 +144,19 @@ impl Render for CommentBox {
                     cx.emit(Done);
                 }
             }))
+            .when(!wide, |frame| frame.flex_col())
+            .when(wide, |frame| frame.items_end())
             .child(
-                Textarea::new(&self.input)
-                    .appearance(false)
-                    .aria_label(hint(&self.place)),
+                div().min_w_0().when(wide, |space| space.flex_1()).child(
+                    Textarea::new(&self.input)
+                        .appearance(false)
+                        .aria_label(hint(&self.place)),
+                ),
             )
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
+                    .when(!wide, |line| line.flex_wrap())
                     .items_center()
                     .gap(px(10.))
                     .pl(px(8.))
@@ -162,7 +169,7 @@ impl Render for CommentBox {
                                 cx.notify();
                             }))
                     }))
-                    .child(div().flex_1())
+                    .when(!wide, |line| line.child(div().flex_1()))
                     .child(key_hint("⌘↩"))
                     .when(self.place.is_some(), |line| {
                         let cancel = ghost("cancel", "Cancel").disabled(self.busy);

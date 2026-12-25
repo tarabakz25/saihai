@@ -9,7 +9,9 @@ use crate::state::*;
 use crate::ui::glyph::*;
 use crate::ui::log::{Log, Source};
 use crate::ui::parts::*;
+use crate::ui::slash::SlashMenu;
 use crate::ui::theme::*;
+use crate::ui::writing::show_markdown;
 use aside::{Aside, framed_diff, task_link};
 use ask::AskCard;
 use gpui_kit::component::Disableable as _;
@@ -50,6 +52,7 @@ pub struct Thread {
     /// Steps the person opened or closed, by the first entry's number.
     opened: HashMap<i64, bool>,
     input: Entity<TextareaState>,
+    slash: Entity<SlashMenu>,
     /// The buttons whose work is under way.
     busy: HashSet<&'static str>,
     discarding: bool,
@@ -73,11 +76,21 @@ impl Thread {
                 .submit_on_enter(true)
                 .placeholder("Message this agent directly. The main agent sees it too.")
         });
+        show_markdown(&input, cx);
         let _typing = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
             InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
             _ => {}
         });
+        let slash = {
+            let id = task_id.clone();
+            let agent = move |now: &Snapshot| {
+                let task = now.task(&id)?;
+                Some((task.channel_id.clone(), task.agent))
+            };
+            cx.new(|cx| SlashMenu::new(&input, vec![], agent, window, cx))
+        };
+        cx.observe(&slash, |_, _, cx| cx.notify()).detach();
         let list = ListState::new(0, ListAlignment::Top, px(600.));
         list.set_follow_mode(FollowMode::Tail);
         Self {
@@ -91,6 +104,7 @@ impl Thread {
             asks: vec![],
             opened: HashMap::new(),
             input,
+            slash,
             busy: HashSet::new(),
             discarding: false,
             details: false,
@@ -564,6 +578,7 @@ impl Thread {
                         })),
                 )
             })
+            .when(!narrow, |bar| bar.child(details_button(cx)))
     }
 
     /// Asks once more, because the work cannot be brought back.
@@ -619,29 +634,38 @@ impl Thread {
                 .gap(px(6.))
                 .child(
                     div()
-                        .flex()
-                        .items_end()
-                        .gap(px(8.))
-                        .pl(px(14.))
-                        .p(px(7.))
                         .rounded(px(12.))
+                        .overflow_hidden()
                         .bg(RAISED)
                         .border_1()
                         .border_color(if focused { LINE_STRONG } else { LINE_CARD })
+                        .map(|frame| SlashMenu::around(&self.slash, frame, cx))
                         .child(
-                            div().flex_1().min_w_0().child(
-                                Textarea::new(&self.input)
-                                    .appearance(false)
-                                    .aria_label("Message this agent")
-                                    .text_size(px(14.)),
-                            ),
-                        )
-                        .child(
-                            while_busy(icon_button("send", Glyph::Send, "Send"), sending)
-                                .disabled(empty || sending)
-                                .bg(SELECTED)
-                                .rounded(px(8.))
-                                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+                            div()
+                                .flex()
+                                .items_end()
+                                .gap(px(8.))
+                                .pl(px(14.))
+                                .p(px(7.))
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Textarea::new(&self.input)
+                                            .appearance(false)
+                                            .aria_label("Message this agent")
+                                            .text_size(px(14.)),
+                                    ),
+                                )
+                                .child(
+                                    while_busy(icon_button("send", Glyph::Send, "Send"), sending)
+                                        .disabled(empty || sending)
+                                        .bg(SELECTED)
+                                        .rounded(px(8.))
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.send(window, cx)
+                                            }),
+                                        ),
+                                ),
                         ),
                 )
                 .child(
@@ -896,9 +920,10 @@ fn blockers<'a>(now: &'a Snapshot, task: &Task) -> Vec<&'a Task> {
 impl Render for Thread {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = State::get(cx);
-        let (now, sidebar) = (
+        let (now, sidebar, details) = (
             state.now.clone(),
             if state.sidebar_open { 240. } else { 8. },
+            state.details_open,
         );
         let Some(task) = now.task(&self.task_id) else {
             return panel().child(empty("This task is gone", "Its channel was removed."));
@@ -929,7 +954,7 @@ impl Render for Thread {
                     .when(narrow && self.details, |body| {
                         body.child(div().size_full().child(self.aside.clone()))
                     })
-                    .when(!narrow, |body| {
+                    .when(!narrow && details, |body| {
                         body.child(
                             div()
                                 .w(px(beside))
