@@ -222,7 +222,7 @@ const tell = (p) => {
   });
   // The grip stands upright beside the lanes, then lies down again.
   const gs = mix(s, Math.min(s, H / 660), lane);
-  $(".grip", stage).setAttribute("transform", `translate(${mix(cx, small ? 8 : 62, lane)} ${mix(cy, H / 2 + 100 * gs, lane)}) scale(${gs * mix(1, small ? .7 : 1, lane)}) rotate(${-lane * 67.5})`);
+  $(".grip", stage).setAttribute("transform", `translate(${mix(cx, small ? 13 : 62, lane)} ${mix(cy, H / 2 + 100 * gs, lane)}) scale(${gs * mix(1, small ? .46 : 1, lane)}) rotate(${-lane * 67.5})`);
   const now = [.17, .35, .55, .74].filter((x) => p > x).length;
   caps.forEach((c, i) => c.classList.toggle("on", i === now));
   say.textContent = WORDS.slice(0, Math.round(clamp(p / .1) * WORDS.length));
