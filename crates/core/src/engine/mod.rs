@@ -1,6 +1,7 @@
 //! The part of the app that keeps running when no window is open.
 
 mod inbox;
+mod quota;
 mod sync;
 mod tasks;
 mod tools;
@@ -91,6 +92,9 @@ pub struct Engine {
     draw: Notify,
     options: Mutex<HashMap<AgentKind, AgentOptions>>,
     commands: Mutex<Commands>,
+    quota: Mutex<HashMap<AgentKind, Quota>>,
+    /// Agents that run, by session. Their workers alone keep them alive.
+    handles: Mutex<HashMap<String, quota::Asked>>,
     /// Where work goes on, whichever thread asked for it.
     runtime: tokio::runtime::Handle,
     /// Repositories on screen, which are refreshed more often.
@@ -191,6 +195,8 @@ impl Engine {
             draw: Notify::new(),
             options: Mutex::default(),
             commands: Mutex::default(),
+            quota: Mutex::default(),
+            handles: Mutex::default(),
             runtime: tokio::runtime::Handle::current(),
             visible: Mutex::default(),
             sync_now: Notify::new(),
@@ -210,6 +216,7 @@ impl Engine {
         let _ = engine.mcp.set(mcp);
         engine.load_inbox();
         engine.load_options();
+        engine.load_quota();
         engine.load_commands()?;
         engine.publish()?;
         tokio::spawn(engine.clone().publish_changes());
@@ -354,6 +361,7 @@ impl Engine {
         next.github = self.inbox.lock().clone();
         next.options = self.options.lock().clone();
         next.commands = self.commands.lock().clone();
+        next.quota = self.quota.lock().clone();
         self.snapshot.send_replace(Arc::new(next));
         Ok(())
     }

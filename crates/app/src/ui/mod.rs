@@ -6,4 +6,5 @@ pub mod log;
 pub mod parts;
 pub mod slash;
 pub mod theme;
+pub mod usage;
 pub mod writing;

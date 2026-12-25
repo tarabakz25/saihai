@@ -11,6 +11,7 @@ use crate::ui::log::{Log, Source};
 use crate::ui::parts::*;
 use crate::ui::slash::SlashMenu;
 use crate::ui::theme::*;
+use crate::ui::usage::UsageMenu;
 use crate::ui::writing::show_markdown;
 use aside::{Aside, framed_diff, task_link};
 use ask::AskCard;
@@ -53,6 +54,7 @@ pub struct Thread {
     opened: HashMap<i64, bool>,
     input: Entity<TextareaState>,
     slash: Entity<SlashMenu>,
+    usage: Entity<UsageMenu>,
     /// The buttons whose work is under way.
     busy: HashSet<&'static str>,
     discarding: bool,
@@ -91,6 +93,15 @@ impl Thread {
             cx.new(|cx| SlashMenu::new(&input, vec![], agent, window, cx))
         };
         cx.observe(&slash, |_, _, cx| cx.notify()).detach();
+        let usage = {
+            let id = task_id.clone();
+            let whose = move |now: &Snapshot| {
+                let task = now.task(&id)?;
+                let own = |s: &&Session| Some(&s.id) == task.session_id.as_ref();
+                Some((task.agent, now.sessions.iter().find(own).cloned()))
+            };
+            cx.new(|cx| UsageMenu::new(&input, whose, cx))
+        };
         let list = ListState::new(0, ListAlignment::Top, px(600.));
         list.set_follow_mode(FollowMode::Tail);
         Self {
@@ -105,6 +116,7 @@ impl Thread {
             opened: HashMap::new(),
             input,
             slash,
+            usage,
             busy: HashSet::new(),
             discarding: false,
             details: false,
@@ -655,6 +667,7 @@ impl Thread {
                                             .text_size(px(14.)),
                                     ),
                                 )
+                                .child(self.usage.clone())
                                 .child(
                                     while_busy(icon_button("send", Glyph::Send, "Send"), sending)
                                         .disabled(empty || sending)

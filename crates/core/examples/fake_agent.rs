@@ -9,25 +9,30 @@
 //!
 //! It really calls the app's MCP tools and really writes files in the task's
 //! worktree. Words in a message decide what it does; [`HELP`] lists them.
-//! `SAIHAI_FAKE_DELAY_MS` is the pause between pieces of text (40).
+//! `SAIHAI_FAKE_DELAY_MS` is the pause between pieces of text (40). With
+//! `SAIHAI_FAKE_QUOTA=none` it knows nothing of limits.
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, CancelNotification, ContentBlock,
-    ContentChunk, Diff, InitializeRequest, InitializeResponse, McpServer, NewSessionRequest,
-    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse,
-    RequestPermissionOutcome, RequestPermissionRequest, ResumeSessionRequest,
-    ResumeSessionResponse, SessionCapabilities, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigOptionValue, SessionConfigSelectOption, SessionId, SessionNotification,
-    SessionResumeCapabilities, SessionSystemPromptCapabilities, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
-    SetSessionModeResponse, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
+    AgentAuthCapabilities, AgentCapabilities, AuthAccount, AuthState, AuthStatusCapabilities,
+    AuthStatusRequest, AuthStatusResponse, AvailableCommand, AvailableCommandsUpdate,
+    CancelNotification, ContentBlock, ContentChunk, Diff, InitializeRequest, InitializeResponse,
+    McpServer, NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
+    PromptRequest, PromptResponse, QuotaCapabilities, QuotaMeter, QuotaPool, QuotaStatusRequest,
+    QuotaStatusResponse, QuotaStatusUpdateNotification, RequestPermissionOutcome,
+    RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigSelectOption, SessionId, SessionNotification, SessionResumeCapabilities,
+    SessionSystemPromptCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
+    TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ToolKind, UsageUpdate,
 };
 use agent_client_protocol::{Agent, Client, Stdio};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -130,6 +135,20 @@ impl Session {
     }
 }
 
+/// Turns so far, each of which uses up some of the plan.
+static TURNS: AtomicU32 = AtomicU32::new(0);
+
+fn pools() -> Vec<QuotaPool> {
+    let used = f64::from(TURNS.load(Ordering::Relaxed)) * 5.;
+    let hours = QuotaMeter::new("five_hour")
+        .label("5-hour limit".to_string())
+        .used_percent(used.min(100.))
+        .resets_at("2100-01-01T00:00:00Z".to_string());
+    // Agents do not always know everything.
+    let week = QuotaMeter::new("seven_day").label("Weekly limit".to_string());
+    vec![QuotaPool::new("plan", vec![hours, week])]
+}
+
 #[tokio::main]
 async fn main() -> agent_client_protocol::Result<()> {
     let sessions = Sessions::default();
@@ -144,10 +163,30 @@ async fn main() -> agent_client_protocol::Result<()> {
                 let session = SessionCapabilities::new()
                     .resume(SessionResumeCapabilities::new())
                     .system_prompt(SessionSystemPromptCapabilities::new());
+                let mut abilities = AgentCapabilities::new().session_capabilities(session);
+                if std::env::var("SAIHAI_FAKE_QUOTA").as_deref() != Ok("none") {
+                    let account = AuthStatusCapabilities::new();
+                    abilities = abilities
+                        .quota(QuotaCapabilities::new())
+                        .auth(AgentAuthCapabilities::new().status(account));
+                }
                 responder.respond(
-                    InitializeResponse::new(hello.protocol_version)
-                        .agent_capabilities(AgentCapabilities::new().session_capabilities(session)),
+                    InitializeResponse::new(hello.protocol_version).agent_capabilities(abilities),
                 )
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_: QuotaStatusRequest, responder, _cx| {
+                responder.respond(QuotaStatusResponse::new(pools()))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_: AuthStatusRequest, responder, _cx| {
+                let account = AuthAccount::new("Fake Max").active(true);
+                let status = AuthStatusResponse::new(AuthState::Authenticated);
+                responder.respond(status.accounts(vec![account]))
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -295,7 +334,13 @@ impl Turn {
             *used += 9_000;
             *used
         };
-        self.update(SessionUpdate::UsageUpdate(UsageUpdate::new(used, 200_000)))
+        self.update(SessionUpdate::UsageUpdate(UsageUpdate::new(used, 200_000)))?;
+        TURNS.fetch_add(1, Ordering::Relaxed);
+        if std::env::var("SAIHAI_FAKE_QUOTA").as_deref() != Ok("none") {
+            let notice = QuotaStatusUpdateNotification::new(pools());
+            self.cx.send_notification(notice)?;
+        }
+        Ok(())
     }
 
     // ---- The main agent ----

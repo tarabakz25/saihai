@@ -8,5 +8,6 @@ mod hub;
 mod inbox;
 mod mcp;
 mod pull_requests;
+mod quota;
 mod restart;
 mod world;

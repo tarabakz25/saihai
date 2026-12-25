@@ -5,6 +5,7 @@ use crate::state::*;
 use crate::ui::glyph::*;
 use crate::ui::parts::*;
 use crate::ui::theme::*;
+use crate::ui::usage::tokens;
 use crate::ui::{diff, log::Log};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -181,14 +182,6 @@ pub fn framed_diff(id: impl Into<ElementId>, file: &FileDiff) -> Div {
 
 fn section(heading: &'static str) -> Div {
     div().flex().flex_col().gap(px(10.)).child(caption(heading))
-}
-
-fn tokens(n: u64) -> String {
-    if n < 1000 {
-        n.to_string()
-    } else {
-        format!("{}k", (n + 500) / 1000)
-    }
 }
 
 /// "12m", from the start to the end or to now.
@@ -395,18 +388,5 @@ impl Render for Aside {
                         aside.child(self.changes(cx).flex_none())
                     })
             })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::tokens;
-
-    #[test]
-    fn rounds_tokens() {
-        assert_eq!(
-            [tokens(0), tokens(940), tokens(62_400), tokens(200_000)],
-            ["0", "940", "62k", "200k"]
-        );
     }
 }
