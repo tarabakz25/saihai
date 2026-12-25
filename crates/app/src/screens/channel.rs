@@ -1,5 +1,6 @@
 //! The conversation with a channel's main agent: instructions, plans and
-//! reports. What the coding agents do in detail stays on their own screens.
+//! reports, and what the agent did to get there. What the coding agents do in
+//! detail stays on their own screens.
 
 use super::composer::{Composer, chip_words};
 use super::github::open_issue;
@@ -7,11 +8,15 @@ use crate::state::*;
 use crate::ui::glyph::*;
 use crate::ui::log::{Log, Source};
 use crate::ui::parts::*;
+use crate::ui::steps::{Key, Opened, Row, rows};
 use crate::ui::theme::*;
+use crate::ui::work;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use saihai_core::model::{Task, *};
+use std::rc::Rc;
+use std::sync::Arc;
 
 const COLUMN: f32 = 780.;
 /// Lines of the panel before the rest is left out.
@@ -22,8 +27,14 @@ pub struct ChannelScreen {
     id: String,
     log: Entity<Log>,
     composer: Entity<Composer>,
+    entries: Arc<Vec<Entry>>,
     /// What the list shows, in step with `list`.
-    entries: Vec<Entry>,
+    rows: Vec<Row>,
+    /// Since when the agent was at work when the rows were made.
+    since: Option<Millis>,
+    opened: Opened,
+    /// The line that was opened or closed since the list was last told.
+    turned: Option<Key>,
     list: ListState,
     /// The report draft being turned into an issue.
     filing: Option<(String, usize)>,
@@ -31,71 +42,97 @@ pub struct ChannelScreen {
     all_links: bool,
 }
 
-/// Whether an entry belongs in the conversation. Tool use and the app's own
-/// prompts to the agent do not.
-fn is_shown(event: &Event) -> bool {
-    !matches!(event, Event::Tool(_) | Event::Brief { .. })
-}
-
 impl ChannelScreen {
     pub fn new(id: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let log = cx.new(|_| Log::new(Source::Channel(id.clone())));
-        cx.observe(&log, |this, log, cx| this.follow(log, cx))
-            .detach();
+        cx.observe(&log, |_, _, cx| cx.notify()).detach();
         cx.observe(&State::entity(cx), |_, _, cx| cx.notify())
             .detach();
-        // One more row than entries: what the agent is writing right now.
+        // One more than there are rows: what the agent is writing right now.
         let list = ListState::new(1, ListAlignment::Bottom, px(600.));
         list.set_follow_mode(FollowMode::Tail);
         Self {
             composer: cx.new(|cx| Composer::new(id.clone(), window, cx)),
             id,
             log,
-            entries: vec![],
+            entries: Arc::default(),
+            rows: vec![],
+            since: None,
+            opened: Opened::new(),
+            turned: None,
             list,
             filing: None,
             all_links: false,
         }
     }
 
-    /// Takes over new entries, keeping the measured rows before them.
-    fn follow(&mut self, log: Entity<Log>, cx: &mut Context<Self>) {
-        let entries: Vec<Entry> = log
-            .read(cx)
-            .entries
-            .iter()
-            .filter(|e| is_shown(&e.event))
-            .cloned()
-            .collect();
-        let same = self
-            .entries
-            .iter()
-            .zip(&entries)
-            .take_while(|(a, b)| a == b)
-            .count();
-        self.list
-            .splice(same..self.entries.len(), entries.len() - same);
-        self.entries = entries;
+    /// Tells the list what is new in the log, or was opened in it.
+    fn follow(&mut self, now: &Snapshot, cx: &mut Context<Self>) {
+        self.log.update(cx, |log, cx| log.refresh(cx));
+        let log = self.log.read(cx);
+        let (entries, since) = (log.entries.clone(), log.live(now).since());
+        if Arc::ptr_eq(&entries, &self.entries) && since == self.since && self.turned.is_none() {
+            return;
+        }
+        let turned = self.turned.take();
+        let rows = rows(&entries, since, &self.opened);
+        work::follow(&self.list, &self.rows, &rows, |row| {
+            let shown = entries.get(row.range());
+            let key = shown.and_then(|all| all.first()).map(|e| row.key(e));
+            shown == self.entries.get(row.range()) && (turned.is_none() || key != turned)
+        });
+        (self.entries, self.rows, self.since) = (entries, rows, since);
+    }
+
+    /// Opens or closes a line of the log.
+    fn toggle(&mut self, key: Key, open: bool, cx: &mut Context<Self>) {
+        self.opened.insert(key, open);
+        self.turned = Some(key);
+        // Opening something is a wish to read it, not to be carried off.
+        self.list.pause_following_tail();
         cx.notify();
     }
 
-    fn entry(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let content = match self.entries.get(index).cloned() {
-            Some(entry) => self.shown(entry, window, cx),
-            None => self.now_writing(cx),
+    fn row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let row = self.rows.get(index).cloned();
+        let entry = row.as_ref().map(|row| &self.entries[row.range().start]);
+        let id = match (&row, entry) {
+            (Some(row), Some(entry)) => format!("{:?}", row.key(entry)).into(),
+            _ => SharedString::from("now"),
         };
+        let content = match &row {
+            Some(Row::Entry(index)) => {
+                let entry = self.entries[*index].clone();
+                Some(self.shown(entry, window, cx))
+            }
+            Some(row) => {
+                let this = cx.weak_entity();
+                let toggle: work::Toggle = Rc::new(move |key, open, cx| {
+                    let _ = this.update(cx, |this, cx| this.toggle(key, open, cx));
+                });
+                work::draw(row, &self.entries, &self.opened, &toggle)
+            }
+            None => Some(self.now_writing(cx)),
+        };
+        let before = index.checked_sub(1).and_then(|index| self.rows.get(index));
+        let near = before
+            .zip(row.as_ref())
+            .and_then(|(before, row)| work::gap(before, row));
         div()
+            .id(id)
             .w_full()
             .flex()
             .justify_center()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(COLUMN))
-                    .px(px(24.))
-                    .pt(px(24.))
-                    .child(content),
-            )
+            .when_some(content, |line, content| {
+                line.child(
+                    div()
+                        .w_full()
+                        .max_w(px(COLUMN))
+                        .px(px(24.))
+                        .pt(px(near.unwrap_or(24.)))
+                        .child(content),
+                )
+            })
             .into_any_element()
     }
 
@@ -157,7 +194,12 @@ impl ChannelScreen {
                 .child(div().pt(px(3.)).child(Glyph::Failed.draw(RED)))
                 .child(div().flex_1().min_w_0().child(text))
                 .into_any_element(),
-            Event::Tool(_) | Event::Brief { .. } => div().into_any_element(),
+            // Tool use and thoughts have rows of their own. The rest is not for
+            // the person.
+            Event::Tool(_)
+            | Event::Thought { .. }
+            | Event::Brief { .. }
+            | Event::TurnEnded { .. } => div().into_any_element(),
         }
     }
 
@@ -173,16 +215,7 @@ impl ChannelScreen {
                 row.child(words("partial", live.partial.clone()))
             })
             .when(live.busy, |row| {
-                row.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .text_size(px(12.))
-                        .text_color(TEXT_MUTED)
-                        .child(spinner(ACCENT))
-                        .child(div().min_w_0().truncate().child(live.activity.clone())),
-                )
+                row.children(work::doing(&live.activity, &self.entries))
             })
             .into_any_element()
     }
@@ -749,8 +782,8 @@ fn outcome(task: &Task, now: &Snapshot) -> Stateful<Div> {
 
 impl Render for ChannelScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.log.update(cx, |log, cx| log.refresh(cx));
         let now = State::get(cx).now.clone();
+        self.follow(&now, cx);
         let Some(channel) = now.channel(&self.id).cloned() else {
             return panel();
         };
@@ -801,7 +834,7 @@ impl Render for ChannelScreen {
                             .child(
                                 list(
                                     self.list.clone(),
-                                    cx.processor(|this, index, window, cx| this.entry(index, window, cx)),
+                                    cx.processor(|this, index, window, cx| this.row(index, window, cx)),
                                 )
                                 .size_full(),
                             )

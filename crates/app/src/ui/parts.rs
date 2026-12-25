@@ -1,6 +1,6 @@
 //! Small pieces shared by the screens.
 
-use super::glyph::{Glyph, agent_logo, icon};
+use super::glyph::{Glyph, agent_logo, icon, turning};
 use super::theme::*;
 use crate::state::{State, ToggleDetails, ToggleSidebar};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -397,13 +397,7 @@ pub fn ci(state: CiState) -> (&'static str, Color) {
 }
 
 pub fn spinner(color: Color) -> AnyElement {
-    icon(Glyph::Running, 14., color)
-        .with_animation(
-            "spin",
-            Animation::new(std::time::Duration::from_millis(1100)).repeat(),
-            |icon, delta| icon.with_transformation(Transformation::rotate(percentage(delta))),
-        )
-        .into_any_element()
+    turning(icon(Glyph::Running, 14., color))
 }
 
 #[cfg(test)]

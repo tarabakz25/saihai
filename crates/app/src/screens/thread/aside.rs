@@ -164,19 +164,9 @@ impl Aside {
                     })),
             )
             .when(open, |row| {
-                row.child(framed_diff("diff", file).mx(px(8.)).mt(px(4.)).mb(px(8.)))
+                row.child(diff::framed("diff", file).mx(px(8.)).mt(px(4.)).mb(px(8.)))
             })
     }
-}
-
-/// A diff in a frame of its own, without repeating the file's name.
-pub fn framed_diff(id: impl Into<ElementId>, file: &FileDiff) -> Div {
-    div()
-        .border_1()
-        .border_color(LINE)
-        .rounded(px(8.))
-        .overflow_hidden()
-        .child(diff::body(id, file, None).restrict_scroll_to_axis())
 }
 
 fn section(heading: &'static str) -> Div {

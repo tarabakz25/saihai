@@ -677,6 +677,10 @@ pub enum Event {
     Agent {
         text: String,
     },
+    /// What went through the agent's mind, as far as it says so.
+    Thought {
+        text: String,
+    },
     Tool(ToolUse),
     Plan {
         plan_id: String,
@@ -690,6 +694,10 @@ pub enum Event {
     },
     Error {
         text: String,
+    },
+    /// The agent stopped working on what it was last told, begun at this time.
+    TurnEnded {
+        began: Millis,
     },
 }
 
@@ -710,11 +718,20 @@ pub struct RepoSync {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Live {
     pub busy: bool,
+    /// When it was given what it works on, or worked on last.
+    pub began: Millis,
     pub activity: String,
     /// What the agent is writing at the moment, not in the log yet.
     pub partial: String,
     /// Bumped whenever the session's log grows.
     pub revision: u64,
+}
+
+impl Live {
+    /// Since when the session has been at work, while it is.
+    pub fn since(&self) -> Option<Millis> {
+        self.busy.then_some(self.began)
+    }
 }
 
 /// Which of the tools the app relies on were found.

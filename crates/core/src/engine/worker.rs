@@ -101,6 +101,10 @@ struct Worker {
     closing: bool,
     /// When to give up on an agent that does not end its turn.
     cancel_by: Option<Instant>,
+    /// When it was given what it works on now.
+    began: Millis,
+    /// Not in the log yet. At most one of the two holds something.
+    thought: String,
     text: String,
     /// The agent has said something in this turn.
     said: bool,
@@ -144,6 +148,8 @@ impl Engine {
             stopping: false,
             closing: false,
             cancel_by: None,
+            began: 0,
+            thought: String::new(),
             text: String::new(),
             said: false,
         };
@@ -339,10 +345,13 @@ impl Worker {
     async fn begin(&mut self, message: Message) {
         let opening = message.opening;
         self.current = Some(message);
+        self.began = now();
         self.begun = false;
         self.keep();
+        let began = self.began;
         self.engine.update_live(&self.session_id, |live| {
             live.busy = true;
+            live.began = began;
             live.activity = "Starting".into();
         });
         let ready = self.ready(opening).await;
@@ -433,6 +442,7 @@ impl Worker {
     async fn handle(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::Text(text) => {
+                self.log_thought();
                 self.text.push_str(&text);
                 let partial = self.text.clone();
                 self.engine.update_live(&self.session_id, |live| {
@@ -440,10 +450,18 @@ impl Worker {
                     live.activity = "Writing".into();
                 });
             }
-            AgentEvent::Thinking => self.activity("Thinking"),
+            AgentEvent::Thinking(thought) => {
+                if !thought.is_empty() {
+                    self.log_text();
+                    self.thought.push_str(&thought);
+                }
+                self.activity("Thinking");
+            }
             AgentEvent::Tool(tool) => {
                 self.flush();
-                if tool.state == ToolState::Running && !tool.title.is_empty() {
+                if tool.state != ToolState::Running {
+                    self.activity("Thinking");
+                } else if !tool.title.is_empty() {
                     self.activity(tool.title.lines().next().unwrap_or_default());
                 }
                 self.engine.log(&self.session_id, &Event::Tool(tool));
@@ -510,8 +528,25 @@ impl Worker {
         }
     }
 
-    /// Moves the text written so far into the log.
+    /// Moves what was thought and written so far into the log.
     fn flush(&mut self) {
+        self.log_thought();
+        self.log_text();
+    }
+
+    fn log_thought(&mut self) {
+        let thought = std::mem::take(&mut self.thought);
+        if thought.contains(char::is_alphanumeric) {
+            self.engine.log(
+                &self.session_id,
+                &Event::Thought {
+                    text: thought.trim().to_string(),
+                },
+            );
+        }
+    }
+
+    fn log_text(&mut self) {
         let text = std::mem::take(&mut self.text);
         if !text.trim().is_empty() {
             self.said = true;
@@ -551,12 +586,19 @@ impl Worker {
             }
             Outcome::Ended => {
                 // Compacting, for one, happens without a word.
-                let silent = ended.filter(|message| message.command && !self.said);
-                if let Some(name) = silent.as_ref().and_then(|m| command_word(&m.text)) {
+                let silent = ended
+                    .as_ref()
+                    .filter(|message| message.command && !self.said);
+                if let Some(name) = silent.and_then(|m| command_word(&m.text)) {
                     let text = format!("{name} finished.");
                     self.engine.log(&self.session_id, &Event::Notice { text });
                 }
             }
+        }
+        if ended.is_some() {
+            let began = self.began;
+            self.engine
+                .log(&self.session_id, &Event::TurnEnded { began });
         }
         match self.engine.store.session(&self.session_id) {
             Ok(session) => self.settle_turn(&session, outcome).await,

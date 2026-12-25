@@ -607,3 +607,38 @@ async fn commands_reach_the_agent_as_they_are() {
     let main = w.main_turn().await;
     assert!(main.prompt.contains("plum") && main.prompt.ends_with("Which word?"));
 }
+
+#[tokio::test]
+async fn the_log_tells_thoughts_from_words_and_where_a_turn_ends() {
+    let mut w = World::local().await;
+    let before = now();
+    w.send("Look around").await;
+    let main = w.main_turn().await;
+    let think = |text: &str| main.emit(AgentEvent::Thinking(text.into()));
+    // Some agents only say that they think.
+    think("");
+    think("…");
+    main.say("First ");
+    think("");
+    main.say("words.");
+    think("Where is ");
+    think("the door?");
+    main.say("There.");
+    main.end();
+    w.quiet().await;
+    let log = w.conversation();
+    let [
+        Event::Human { .. },
+        Event::Agent { text: first },
+        Event::Thought { text: thought },
+        Event::Agent { text: last },
+        Event::TurnEnded { began },
+    ] = log.as_slice()
+    else {
+        panic!("{log:?}");
+    };
+    assert_eq!(first, "First words.");
+    assert_eq!(thought, "Where is the door?");
+    assert_eq!(last, "There.");
+    assert!((before..=now()).contains(began));
+}
