@@ -110,6 +110,7 @@ struct Agent {
     asked: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     alive: Arc<AtomicUsize>,
     chosen: Arc<Mutex<Vec<Chosen>>>,
+    quota: Arc<Mutex<Option<Quota>>>,
 }
 
 /// A model and an effort.
@@ -166,6 +167,11 @@ impl AgentHandle for Agent {
 
     fn choose(&self, model: Option<String>, effort: Option<String>) {
         self.chosen.lock().push((model, effort));
+    }
+
+    fn ask_quota(&self, answer: oneshot::Sender<anyhow::Result<Quota>>) {
+        let quota = self.quota.lock().clone();
+        let _ = answer.send(quota.ok_or_else(|| anyhow::anyhow!("not signed in")));
     }
 }
 
@@ -297,6 +303,8 @@ pub struct Agents {
     alive: Arc<AtomicUsize>,
     /// What running agents were told to go on with.
     pub chosen: Arc<Mutex<Vec<Chosen>>>,
+    /// What running agents say about their account's limits.
+    pub quota: Arc<Mutex<Option<Quota>>>,
 }
 
 #[async_trait::async_trait]
@@ -325,6 +333,7 @@ impl Launcher for Agents {
             asked: Arc::default(),
             alive: self.alive.clone(),
             chosen: self.chosen.clone(),
+            quota: self.quota.clone(),
         }))
     }
 

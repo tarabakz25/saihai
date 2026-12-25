@@ -10,4 +10,5 @@ pub mod prose;
 pub mod side;
 pub mod slash;
 pub mod theme;
+pub mod usage;
 pub mod writing;

@@ -5,15 +5,17 @@
 
 mod acp;
 mod install;
+mod quota;
 
 pub use acp::AcpLauncher;
 pub(crate) use acp::clip;
 
-use crate::model::{AgentKind, AgentOptions, Permissions, SlashCommand, ToolUse};
+use crate::model::{AgentKind, AgentOptions, Limit, Permissions, Quota, SlashCommand, ToolUse};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -66,6 +68,8 @@ pub enum AgentEvent {
         used: u64,
         size: u64,
     },
+    /// All limits of its account, whenever they change.
+    Limits(Vec<Limit>),
     /// The turn ended normally, or because it was cancelled.
     TurnEnded {
         cancelled: bool,
@@ -86,6 +90,9 @@ pub trait AgentHandle: Send + Sync {
     fn answer(&self, request_id: &str, allow: bool);
     /// Goes on with another model or effort. `None` leaves it as it is.
     fn choose(&self, model: Option<String>, effort: Option<String>);
+    /// Asks how much of the account's limits is used, beside any turn. The
+    /// sender is dropped when the agent is gone.
+    fn ask_quota(&self, answer: oneshot::Sender<Result<Quota>>);
 }
 
 #[async_trait::async_trait]

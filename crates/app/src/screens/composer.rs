@@ -12,6 +12,7 @@ use crate::ui::parts::*;
 use crate::ui::picture::{Pictures, to_send, without};
 use crate::ui::slash::SlashMenu;
 use crate::ui::theme::*;
+use crate::ui::usage::UsageMenu;
 use crate::ui::writing::show_markdown;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -39,6 +40,7 @@ pub struct Composer {
     slash: Entity<SlashMenu>,
     sending: bool,
     models: ModelMenu,
+    usage: Entity<UsageMenu>,
     speech: Entity<SpeechState>,
     /// What was heard so far, as it stands in the text.
     spoken: Option<String>,
@@ -87,6 +89,16 @@ impl Composer {
         };
         let pictures = cx.new(|cx| Pictures::new(&input, repo, cx));
         let models = ModelMenu::new(window, cx);
+        let usage = {
+            let id = channel_id.clone();
+            let whose = move |now: &Snapshot| {
+                let agent = now.channel(&id)?.main_agent;
+                // Another agent starts with an empty context of its own.
+                let session = now.main_session(&id).filter(|s| s.agent == agent);
+                Some((agent, session.cloned()))
+            };
+            cx.new(|cx| UsageMenu::new(&input, whose, cx))
+        };
         let speech = cx.new(SpeechState::new);
         let subscriptions = [
             cx.subscribe_in(&input, window, Self::on_input),
@@ -114,6 +126,7 @@ impl Composer {
             slash,
             sending: false,
             models,
+            usage,
             speech,
             spoken: None,
             _subscriptions: subscriptions,
@@ -597,6 +610,7 @@ impl Render for Composer {
                         )
                     })
                     .children(self.model_chip(cx))
+                    .child(self.usage.clone())
                     .child(self.voice_button(cx))
                     .child(
                         send_button("send", "Send", !empty, cx)

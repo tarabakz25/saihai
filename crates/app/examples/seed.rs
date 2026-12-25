@@ -341,6 +341,49 @@ fn fill_options(store: &Store) -> Result<()> {
     store.set_setting("options:codex", &serde_json::to_string(&codex)?)
 }
 
+/// What the agents said last about the limits of their accounts.
+fn fill_quota(store: &Store, at: Millis) -> Result<()> {
+    let limit = |name: &str, used, resets_in: Option<Millis>, state| Limit {
+        name: name.into(),
+        used_percent: used,
+        resets_at: resets_in.map(|time| at + time),
+        state,
+    };
+    let quota = |account: &str, limits| Quota {
+        account: Some(account.into()),
+        limits: Some(limits),
+        read_at: at - 2 * MINUTE,
+    };
+    let claude = vec![
+        limit(
+            "5-hour limit",
+            Some(14.),
+            Some(200 * MINUTE),
+            LimitState::Fine,
+        ),
+        limit(
+            "Weekly limit",
+            Some(91.),
+            Some(2 * DAY),
+            LimitState::Warning,
+        ),
+        limit(
+            "Fable weekly",
+            Some(100.),
+            Some(2 * DAY),
+            LimitState::Exceeded,
+        ),
+    ];
+    let claude = quota("Claude Max", claude);
+    store.set_setting("quota:claude", &serde_json::to_string(&claude)?)?;
+    let codex = vec![
+        limit("5h limit", Some(0.4), Some(90 * MINUTE), LimitState::Fine),
+        limit("Weekly limit", None, None, LimitState::Fine),
+    ];
+    let codex = quota("ChatGPT Plus", codex);
+    store.set_setting("quota:codex", &serde_json::to_string(&codex)?)
+}
+
 /// What can be told an agent with a `/`.
 fn fill_commands(store: &Store, channel: &str) -> Result<()> {
     let command = |name: &str, description: &str, hint: &str, skill: bool| SlashCommand {
@@ -1017,6 +1060,7 @@ fn main() -> Result<()> {
     )?;
     fill_github_inbox(&seed)?;
     fill_options(store)?;
+    fill_quota(store, seed.at)?;
     for channel in ["agent-app", "web-dashboard", "cli-tools"] {
         fill_commands(store, channel)?;
     }

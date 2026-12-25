@@ -409,6 +409,7 @@ impl Worker {
             handle: handle.clone(),
             events,
         });
+        engine.note_running(&session, &handle);
 
         // Read again: the launch may have taken a while.
         let mut session = engine.store.session(&self.session_id)?;
@@ -469,6 +470,11 @@ impl Worker {
                 if let Ok(session) = self.engine.store.session(&self.session_id) {
                     self.engine
                         .keep_commands(&session.channel_id, session.agent, commands);
+                }
+            }
+            AgentEvent::Limits(limits) => {
+                if let Ok(session) = self.engine.store.session(&self.session_id) {
+                    self.engine.keep_limits(session.agent, limits);
                 }
             }
             AgentEvent::Usage { used, size } => {
