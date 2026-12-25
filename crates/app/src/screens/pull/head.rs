@@ -45,11 +45,17 @@ impl PullScreen {
                 .items_center()
                 .gap(px(8.))
                 .pl(px(24.)),
-            false => header(cx).border_b_0().gap(px(8.)).child(
-                icon_button("back", Glyph::Back, "Pull Requests")
-                    .ml(px(-8.))
-                    .on_click(|_, _, cx| State::go(Route::Pulls, cx)),
-            ),
+            false => {
+                let (list, label) = match State::get(cx).came_from_issues() {
+                    true => (Route::Issues, "Issues"),
+                    false => (Route::Pulls, "Pull Requests"),
+                };
+                header(cx).border_b_0().gap(px(8.)).child(
+                    icon_button("back", Glyph::Back, label)
+                        .ml(px(-8.))
+                        .on_click(move |_, _, cx| State::go(list.clone(), cx)),
+                )
+            }
         };
         let to = Route::Pull {
             repo: self.repo.clone(),

@@ -2,11 +2,14 @@
 //! reports. What the coding agents do in detail stays on their own screens.
 
 use super::composer::{Composer, chip_words};
-use super::github::open_issue;
+use super::github::{open_issue, room};
 use crate::state::*;
 use crate::ui::glyph::*;
 use crate::ui::log::{Log, Source};
+use crate::ui::mention::Mentions;
 use crate::ui::parts::*;
+use crate::ui::picture::sent;
+use crate::ui::side::Side;
 use crate::ui::theme::*;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -14,6 +17,11 @@ use gpui_kit::*;
 use saihai_core::model::{Task, *};
 
 const COLUMN: f32 = 780.;
+const DETAILS: Side = Side {
+    name: "channel-details",
+    usual: 280.,
+    least: 220.,
+};
 /// Lines of the panel before the rest is left out.
 const SUBAGENTS: usize = 8;
 const LINKS: usize = 10;
@@ -102,33 +110,44 @@ impl ChannelScreen {
     fn shown(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let now = State::get(cx).now.clone();
         match entry.event {
-            Event::Human { text, refs } => div()
+            Event::Human { text, refs, images } => div()
                 .flex()
-                .justify_end()
-                .child(
-                    div()
-                        .max_w(relative(0.78))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .px(px(15.))
-                        .py(px(11.))
-                        .bg(SELECTED)
-                        .rounded(px(12.))
-                        .text_size(px(14.))
-                        .when(!refs.is_empty(), |bubble| {
-                            bubble.child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(6.))
-                                    .text_size(px(13.))
-                                    .children(refs.iter().map(|item| reference(item, cx))),
-                            )
-                        })
-                        .when(!text.is_empty(), |bubble| {
-                            bubble.child(markdown(("human", entry.seq as usize), text))
-                        }),
+                .flex_col()
+                .items_end()
+                .gap(px(8.))
+                .when(!images.is_empty(), |said| {
+                    said.child(sent(entry.seq, &images))
+                })
+                .when(
+                    !Mentions::new(&images).are_all(&text) || !refs.is_empty(),
+                    |said| {
+                        said.child(
+                            div()
+                                .max_w(relative(0.78))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .px(px(15.))
+                                .py(px(11.))
+                                .bg(SELECTED)
+                                .rounded(px(12.))
+                                .text_size(px(14.))
+                                .when(!refs.is_empty(), |bubble| {
+                                    bubble.child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(6.))
+                                            .text_size(px(13.))
+                                            .children(refs.iter().map(|item| reference(item, cx))),
+                                    )
+                                })
+                                .when(!text.is_empty(), |bubble| {
+                                    let id = ("human", entry.seq as usize);
+                                    bubble.child(markdown(id, text).mentions(&images))
+                                }),
+                        )
+                    },
                 )
                 .into_any_element(),
             Event::Agent { text } => words(("agent", entry.seq as usize), text),
@@ -462,12 +481,8 @@ impl ChannelScreen {
         let shown = if self.all_links { items.len() } else { LINKS };
         div()
             .id("details")
-            .w(px(280.))
-            .h_full()
-            .flex_none()
+            .size_full()
             .overflow_y_scroll()
-            .border_l_1()
-            .border_color(LINE)
             .px(px(12.))
             .py(px(18.))
             .flex()
@@ -814,7 +829,10 @@ impl Render for ChannelScreen {
                         ),
                     ),
             )
-            .when(details, |panel| panel.child(self.details(&channel, &now, cx)))
+            .when(details, |panel| {
+                let details = self.details(&channel, &now, cx);
+                panel.child(DETAILS.frame(room(window, cx), details, cx))
+            })
     }
 }
 
@@ -844,6 +862,7 @@ mod tests {
             event: Event::Human {
                 text: String::new(),
                 refs,
+                images: vec![],
             },
         };
         let entries = [

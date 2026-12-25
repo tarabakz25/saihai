@@ -278,6 +278,7 @@ impl ItemList {
         });
         let changed = self.wish.picks != Wish::usual(kind);
         let menu = menu_frame("filter-parts", PARTS, height - 120.)
+            .on_any_mouse_down(keep_press)
             .child(
                 div()
                     .flex()
@@ -310,6 +311,12 @@ impl ItemList {
             .gap(px(4.))
             .track_focus(&self.menu_focus)
             .on_key_down(cx.listener(Self::on_filter_key))
+            // The two frames differ in height. What is left free around them
+            // looks like the screen behind, so a press there closes as well.
+            .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.show_filter(false, cx);
+                cx.stop_propagation();
+            }))
             .children(part.map(|at| self.choice_menu(at, height, cx)))
             .child(menu)
     }
@@ -338,6 +345,7 @@ impl ItemList {
         // Its place, so that another part does not start scrolled.
         menu_frame(("filter-choices", at), CHOICES, height - 120. - above)
             .mt(px(above))
+            .on_any_mouse_down(keep_press)
             // On its way here the pointer left another line.
             .on_hover(cx.listener(|this, over: &bool, _, _| {
                 if *over {

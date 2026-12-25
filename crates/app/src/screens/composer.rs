@@ -7,12 +7,14 @@ mod voice;
 
 use crate::state::{Route, State};
 use crate::ui::glyph::*;
+use crate::ui::mention::draw_piece;
 use crate::ui::parts::*;
+use crate::ui::picture::{Pictures, to_send, without};
 use crate::ui::slash::SlashMenu;
 use crate::ui::theme::*;
 use crate::ui::writing::show_markdown;
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState,
 };
@@ -24,7 +26,6 @@ use model_menu::ModelMenu;
 use saihai_core::github::urls_in;
 use saihai_core::model::*;
 use std::ops::Range;
-use std::path::Path;
 
 /// The most items the picker offers at once.
 const OFFERED: usize = 8;
@@ -33,6 +34,7 @@ pub struct Composer {
     channel_id: String,
     input: Entity<TextareaState>,
     refs: Vec<RefSnapshot>,
+    pictures: Entity<Pictures>,
     picker: Option<Picker>,
     slash: Entity<SlashMenu>,
     sending: bool,
@@ -40,7 +42,7 @@ pub struct Composer {
     speech: Entity<SpeechState>,
     /// What was heard so far, as it stands in the text.
     spoken: Option<String>,
-    _subscriptions: [Subscription; 6],
+    _subscriptions: [Subscription; 7],
 }
 
 struct Picker {
@@ -63,37 +65,12 @@ fn typed_reference(text: &str, cursor: usize) -> Option<Range<usize>> {
     (!joined && !word.contains(char::is_whitespace) && !word.contains('#')).then_some(start..cursor)
 }
 
-/// The text without a range, and without the spaces that only set it apart:
-/// between Japanese words none stays, between others one.
-fn without(text: &str, range: Range<usize>) -> (String, usize) {
-    let (mut before, mut after) = (&text[..range.start], &text[range.end..]);
-    if before.is_empty() || before.ends_with(' ') {
-        after = after.trim_start_matches(' ');
-    }
-    if before
-        .trim_end_matches(' ')
-        .chars()
-        .next_back()
-        .is_some_and(|c| !c.is_ascii())
-    {
-        before = before.trim_end_matches(' ');
-    }
-    (format!("{before}{after}"), before.len())
-}
-
-/// How a file is named in a message: from the repository, if it is in there.
-fn path_words(path: &Path, repo: &Path) -> String {
-    let inside = path.strip_prefix(repo).ok();
-    let path = inside.filter(|p| !p.as_os_str().is_empty()).unwrap_or(path);
-    format!("`{}`", path.display())
-}
-
 impl Composer {
     pub fn new(channel_id: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let name = State::get(cx)
+        let (name, repo) = State::get(cx)
             .now
             .channel(&channel_id)
-            .map(|c| c.name.clone())
+            .map(|c| (c.name.clone(), c.repo_path.clone()))
             .unwrap_or_default();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -108,6 +85,7 @@ impl Composer {
             let agent = move |now: &Snapshot| Some((id.clone(), now.channel(&id)?.main_agent));
             cx.new(|cx| SlashMenu::new(&input, vec![SlashCommand::plan()], agent, window, cx))
         };
+        let pictures = cx.new(|cx| Pictures::new(&input, repo, cx));
         let models = ModelMenu::new(window, cx);
         let speech = cx.new(SpeechState::new);
         let subscriptions = [
@@ -124,12 +102,14 @@ impl Composer {
             cx.subscribe_in(&speech, window, Self::on_speech),
             cx.observe(&speech, |_, _, cx| cx.notify()),
             cx.observe(&slash, |_, _, cx| cx.notify()),
+            cx.observe(&pictures, |_, _, cx| cx.notify()),
             cx.subscribe_in(models.search(), window, Self::on_model_search),
         ];
         let mut this = Self {
             channel_id,
             input,
             refs: vec![],
+            pictures,
             picker: None,
             slash,
             sending: false,
@@ -338,41 +318,14 @@ impl Composer {
         cx.notify();
     }
 
-    /// Lets the person choose files, whose paths then stand in the message.
-    /// The agent works on this Mac and reads them itself.
+    /// Lets the person choose files: images are attached, and the paths of
+    /// others stand in the message. The agent works on this Mac and reads them
+    /// itself.
     fn attach_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
+        self.pictures
+            .update(cx, |pictures, cx| pictures.choose(window, cx));
         cx.notify();
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
-            multiple: true,
-            prompt: Some("Attach".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                let repo = this.channel(cx).map(|channel| channel.repo_path.clone());
-                let repo = repo.unwrap_or_default();
-                let words = paths.iter().map(|path| path_words(path, &repo));
-                let words = words.collect::<Vec<_>>().join(" ");
-                this.input.update(cx, |input, cx| {
-                    let (text, cursor) = (input.value(), input.cursor());
-                    let ahead = text.get(..cursor).unwrap_or_default();
-                    let gap = if ahead.is_empty() || ahead.ends_with(char::is_whitespace) {
-                        ""
-                    } else {
-                        " "
-                    };
-                    input.insert(format!("{gap}{words} "), window, cx);
-                    input.focus(window, cx);
-                });
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -384,6 +337,8 @@ impl Composer {
         self.hush(cx);
         self.picker = None;
         let refs = std::mem::take(&mut self.refs);
+        let pictures = self.pictures.read(cx).held(cx);
+        self.pictures.update(cx, |held, cx| held.clear(cx));
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         let (engine, id, this) = (
@@ -393,7 +348,11 @@ impl Composer {
         );
         let work = {
             let (text, refs) = (text.clone(), refs.clone());
-            async move { engine.send_message(&id, &text, refs).await }
+            let (pictures, renderer) = (pictures.clone(), cx.svg_renderer());
+            async move {
+                let images = to_send(&pictures, renderer)?;
+                engine.send_message(&id, &text, refs, images).await
+            }
         };
         State::attempt(window, cx, work, move |result, window, cx| {
             this.update(cx, |this, cx| {
@@ -401,6 +360,8 @@ impl Composer {
                 if result.is_err() {
                     // Nothing the person wrote is lost.
                     this.refs = refs;
+                    this.pictures
+                        .update(cx, |held, cx| held.give_back(pictures, cx));
                     this.input
                         .update(cx, |input, cx| input.set_value(text, window, cx));
                 }
@@ -542,6 +503,7 @@ impl Render for Composer {
         let busy = session
             .and_then(|s| state.now.live.get(&s.id))
             .is_some_and(|live| live.busy);
+        let pictures = !self.pictures.read(cx).held(cx).is_empty();
         let empty = self.input.read(cx).value().trim().is_empty() && self.refs.is_empty();
         let on_github = self.repo(cx).is_some();
         div()
@@ -551,6 +513,7 @@ impl Render for Composer {
             .bg(RAISED)
             .overflow_hidden()
             .map(|frame| SlashMenu::around(&self.slash, frame, cx))
+            .map(|frame| Pictures::around(&self.pictures, frame))
             // The input would take these keys for itself.
             .when(open, |frame| {
                 frame
@@ -575,14 +538,22 @@ impl Render for Composer {
                         cx.stop_propagation();
                         cx.notify();
                     }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.picker = None;
+                        cx.notify();
+                    }))
                     .child(self.picker_list(cx))
             })
             .when(!self.refs.is_empty(), |frame| frame.child(self.chips(cx)))
+            .when(pictures, |frame| frame.child(self.pictures.clone()))
             .child(
                 div().px(px(4.)).pt(px(6.)).child(
                     Textarea::new(&self.input)
                         .appearance(false)
                         .text_size(px(14.))
+                        .on_paste(Pictures::paste(&self.pictures))
+                        .token(draw_piece)
+                        .on_token_click(Pictures::open(&self.pictures))
                         .aria_label("Message the main agent"),
                 ),
             )
@@ -628,24 +599,8 @@ impl Render for Composer {
                     .children(self.model_chip(cx))
                     .child(self.voice_button(cx))
                     .child(
-                        Button::new("send")
-                            .custom(
-                                ButtonCustomVariant::new(cx)
-                                    .color(SEND.into())
-                                    .hover(SEND.alpha(0.85))
-                                    .active(SEND.alpha(0.7))
-                                    .foreground(white()),
-                            )
-                            // The variant alone would only be tinted.
-                            .bg(SEND)
-                            .accessibility_label("Send")
-                            .tooltip("Send")
-                            .icon(Glyph::Send.kit().size(px(16.)).text_color(white()))
-                            .size(px(32.))
-                            .p_0()
+                        send_button("send", "Send", !empty, cx)
                             .ml(px(4.))
-                            .rounded(px(16.))
-                            .opacity(if empty { 0.45 } else { 1. })
                             .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
                     ),
             )
@@ -666,21 +621,5 @@ mod tests {
         assert_eq!(at_end("see #42 and"), None);
         assert_eq!(at_end("C#"), None);
         assert_eq!(typed_reference("#4 more", 2), Some(0..2));
-    }
-
-    #[test]
-    fn files_are_named_from_the_repository() {
-        let words = |path: &str| path_words(Path::new(path), Path::new("/code/app"));
-        assert_eq!(words("/code/app/src/a.rs"), "`src/a.rs`");
-        assert_eq!(words("/code/app"), "`/code/app`");
-        assert_eq!(words("/Users/me/a shot.png"), "`/Users/me/a shot.png`");
-    }
-
-    #[test]
-    fn removes_a_reference_with_its_space() {
-        assert_eq!(without("see #42 now", 4..7), ("see now".into(), 4));
-        assert_eq!(without("#42 now", 0..3), ("now".into(), 0));
-        assert_eq!(without("まず#42を", 6..9), ("まずを".into(), 6));
-        assert_eq!(without("まず #42 を", 7..10), ("まずを".into(), 6));
     }
 }

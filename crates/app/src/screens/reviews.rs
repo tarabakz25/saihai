@@ -378,7 +378,7 @@ impl Reviews {
         }
         let engine = State::get(cx).engine.clone();
         let (key, task) = (id.clone(), id.clone());
-        let work = async move { engine.message_task(&task, &text).await };
+        let work = async move { engine.message_task(&task, &text, vec![]).await };
         let done = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             this.drafts.remove(&id);
             if this.shown.as_ref() == Some(&id) {

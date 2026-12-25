@@ -346,6 +346,14 @@ pub struct Report {
     pub read: bool,
 }
 
+/// An image attached to a message that is yet to be sent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewImage {
+    /// With its extension, by which the agents tell what it is.
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
 /// An issue or pull request as it was when it was attached to a message.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RefSnapshot {
@@ -396,6 +404,16 @@ impl GithubItem {
             updated_at: self.updated_at,
         }
     }
+}
+
+/// A pull request that closes an issue once it is merged.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PullLink {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub state: ItemState,
+    pub draft: bool,
 }
 
 /// One entry of the person's notifications on GitHub.
@@ -479,6 +497,24 @@ pub struct Comment {
     /// `path:line` for a comment on the diff.
     pub place: Option<String>,
     pub created_at: Millis,
+}
+
+/// Where a text stands on GitHub.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Passage {
+    pub repo: String,
+    pub number: u64,
+    /// The comment's id. `None` is what was written when it was opened.
+    pub comment: Option<String>,
+}
+
+/// The text with the box at `marker` ticked or cleared. `None` if there is no
+/// box at that place.
+pub fn with_box(text: &str, marker: std::ops::Range<usize>, checked: bool) -> Option<String> {
+    let there = text.get(marker.clone())?;
+    let mark = if checked { "[x]" } else { "[ ]" };
+    let known = there.len() == 3 && there.starts_with('[') && there.ends_with(']');
+    known.then(|| format!("{}{mark}{}", &text[..marker.start], &text[marker.end..]))
 }
 
 /// Everything the pull request page shows beyond the list row.
@@ -669,6 +705,9 @@ pub enum Event {
     Human {
         text: String,
         refs: Vec<RefSnapshot>,
+        /// Where the app keeps its copies.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<PathBuf>,
     },
     /// Written by the app or the main agent on the person's behalf.
     Brief {
@@ -740,6 +779,8 @@ pub struct Snapshot {
     pub links: Vec<TaskLink>,
     pub items: Arc<Vec<GithubItem>>,
     pub sync: HashMap<String, RepoSync>,
+    /// GitHub is being read because the person asked for it.
+    pub syncing: bool,
     pub live: HashMap<String, Live>,
     /// Pull requests by task that nothing is holding back any more.
     pub reviews: Vec<String>,

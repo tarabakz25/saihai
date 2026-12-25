@@ -719,6 +719,7 @@ mod tests {
             event: Event::Human {
                 text: "me".into(),
                 refs: vec![],
+                images: vec![],
             },
         });
         assert_eq!(

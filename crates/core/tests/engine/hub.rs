@@ -38,6 +38,8 @@ pub struct Data {
     pub pulls: Vec<Pull>,
     /// Id, kind of subject, its number, reason, and whether it is unread.
     pub notifications: Vec<(String, &'static str, u64, &'static str, bool)>,
+    /// An issue, and the number, title and state of one that closes it.
+    pub closed_by: Vec<(u64, u64, &'static str, &'static str)>,
     /// Pull requests elsewhere that wait for the person's review.
     pub review_requests: Vec<(String, u64, String)>,
     /// `METHOD /path` of everything that was changed, with the payload.
@@ -212,6 +214,11 @@ impl Hub {
                     let all = data.issues.iter().map(issue);
                     Some(all.chain(data.pulls.iter().map(as_issue)).collect())
                 }
+                ["issues", "comments", id] => {
+                    let mut all = data.pulls.iter().flat_map(|p| &p.comments);
+                    all.nth(id.parse::<usize>().unwrap() - 1)
+                        .map(|(_, _, text)| json!({ "body": text }))
+                }
                 ["issues", number] => {
                     let found = data.issues.iter().find(|i| i.0.to_string() == *number);
                     found.map(issue).or_else(|| pull(number).map(as_issue))
@@ -263,7 +270,38 @@ impl Hub {
         }
     }
 
+    fn linked(&self, asked: &Value) -> (u16, Value) {
+        assert_eq!(asked["owner"], "me");
+        assert_eq!(asked["name"], "app");
+        let data = self.data.lock();
+        let pulls: Vec<_> = data
+            .closed_by
+            .iter()
+            .filter(|p| asked["number"] == p.0)
+            .collect();
+        if pulls.is_empty() {
+            let message = "Could not resolve to an Issue.";
+            let nothing = json!({ "repository": { "issue": null } });
+            return (
+                200,
+                json!({ "data": nothing, "errors": [{ "message": message }] }),
+            );
+        }
+        let nodes = pulls.iter().map(|(_, number, title, state)| {
+            json!({
+                "number": number, "title": title, "isDraft": false,
+                "state": state, "repository": { "nameWithOwner": REPO },
+            })
+        });
+        let nodes = json!({ "nodes": nodes.collect::<Value>() });
+        let issue = json!({ "closedByPullRequestsReferences": nodes });
+        (200, json!({ "data": { "repository": { "issue": issue } } }))
+    }
+
     fn write(&self, method: &Method, path: &str, payload: Value) -> (u16, Value) {
+        if path == "/graphql" {
+            return self.linked(&payload["variables"]);
+        }
         let call = format!("{method} {path}");
         self.change(|data| data.writes.push((call, payload.clone())));
         if let Some(id) = path.strip_prefix("/notifications/threads/") {
@@ -363,6 +401,17 @@ impl Hub {
                 assert_eq!(self.head(&self.pull(number).head), text("sha"));
                 self.merge(number);
                 (200, json!({ "merged": true }))
+            }
+            ["issues", "comments", id] => {
+                self.change(|data| {
+                    let mut all = data.pulls.iter_mut().flat_map(|p| &mut p.comments);
+                    all.nth(id.parse::<usize>().unwrap() - 1).unwrap().2 = text("body");
+                });
+                (200, json!({}))
+            }
+            ["issues", number] => {
+                self.change_pull(number.parse().unwrap(), |pull| pull.body = text("body"));
+                (200, json!({}))
             }
             ["issues", number, "comments"] => {
                 let number: u64 = number.parse().unwrap();
