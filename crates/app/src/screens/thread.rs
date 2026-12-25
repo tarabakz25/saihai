@@ -3,16 +3,17 @@
 mod aside;
 mod ask;
 mod editor;
-mod steps;
 
 use crate::state::*;
 use crate::ui::glyph::*;
 use crate::ui::log::{Log, Source};
 use crate::ui::parts::*;
 use crate::ui::slash::SlashMenu;
+use crate::ui::steps::{Key, Opened, Row, rows};
 use crate::ui::theme::*;
+use crate::ui::work;
 use crate::ui::writing::show_markdown;
-use aside::{Aside, framed_diff, task_link};
+use aside::{Aside, task_link};
 use ask::AskCard;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::Button;
@@ -21,9 +22,9 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use saihai_core::model::{Task, *};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
-use steps::{Body, Row, Step};
 
 /// The column messages are read in.
 const COLUMN: f32 = 760.;
@@ -49,8 +50,9 @@ pub struct Thread {
     entries: Arc<Vec<Entry>>,
     live: Live,
     asks: Vec<Entity<AskCard>>,
-    /// Steps the person opened or closed, by the first entry's number.
-    opened: HashMap<i64, bool>,
+    opened: Opened,
+    /// The line that was opened or closed since the list was last told.
+    turned: Option<Key>,
     input: Entity<TextareaState>,
     slash: Entity<SlashMenu>,
     /// The buttons whose work is under way.
@@ -102,7 +104,8 @@ impl Thread {
             entries: Arc::default(),
             live: Live::default(),
             asks: vec![],
-            opened: HashMap::new(),
+            opened: Opened::new(),
+            turned: None,
             input,
             slash,
             busy: HashSet::new(),
@@ -236,14 +239,18 @@ impl Thread {
             }
         }
 
-        let mut items: Vec<Item> = if Arc::ptr_eq(&entries, &self.entries) {
+        let as_before = Arc::ptr_eq(&entries, &self.entries)
+            && live.busy == self.live.busy
+            && self.turned.is_none();
+        let mut items: Vec<Item> = if as_before {
             self.items
                 .iter()
                 .filter(|item| matches!(item, Item::Row(_)))
                 .cloned()
                 .collect()
         } else {
-            steps::rows(&entries).into_iter().map(Item::Row).collect()
+            let rows = rows(&entries, live.busy, &self.opened);
+            rows.into_iter().map(Item::Row).collect()
         };
         items.extend(
             self.asks
@@ -252,25 +259,24 @@ impl Thread {
         );
         items.push(Item::Tail);
 
-        let same = items.iter().zip(&self.items).take_while(|(new, old)| {
-            let kept = |row: &Row| entries.get(row.range()) == self.entries.get(row.range());
-            new == old && !matches!(new, Item::Row(row) if !kept(row))
-        });
-        let same = if Arc::ptr_eq(&entries, &self.entries) && items == self.items {
-            items.len()
-        } else {
-            same.count()
-        };
-        let (before, after) = (self.items.len(), items.len());
-        self.list
-            .remeasure_items(same.min(before)..before.min(after));
-        if before != after {
-            self.list
-                .splice(before.min(after)..before, after.saturating_sub(before));
-            // A guess for rows not yet drawn. Without one they count as nothing,
-            // and scrolling up from the end lands on the first row.
-            let _ = self.list.clone().with_uniform_item_height(px(72.));
+        if !as_before || items != self.items {
+            let turned = self.turned.take();
+            work::follow(&self.list, &self.items, &items, |item| match item {
+                Item::Row(row) => {
+                    let shown = entries.get(row.range());
+                    shown == self.entries.get(row.range())
+                        && (turned.is_none()
+                            || shown.and_then(|all| all.first()).map(|e| row.key(e)) != turned)
+                }
+                _ => true,
+            });
+            if items.len() != self.items.len() {
+                // A guess for rows not yet drawn. Without one they count as nothing,
+                // and scrolling up from the end lands on the first row.
+                let _ = self.list.clone().with_uniform_item_height(px(72.));
+            }
         }
+        let after = items.len();
         if live != self.live {
             self.list.remeasure_items(after - 1..after);
         }
@@ -281,14 +287,18 @@ impl Thread {
         let Some(item) = self.items.get(index).cloned() else {
             return div().into_any_element();
         };
-        let step_before = index > 0 && matches!(self.items[index - 1], Item::Row(Row::Step(_)));
+        let near = match (index.checked_sub(1).map(|i| &self.items[i]), &item) {
+            (Some(Item::Row(before)), Item::Row(row)) => work::gap(before, row),
+            _ => None,
+        };
         let content = match &item {
             Item::Row(Row::Entry(index)) => self.message(*index, window, cx),
-            Item::Row(Row::Step(range)) => {
-                let entries = self.entries.clone();
-                entries
-                    .get(range.clone())
-                    .and_then(|entries| self.step(entries, cx))
+            Item::Row(row) => {
+                let this = cx.weak_entity();
+                let toggle: work::Toggle = Rc::new(move |key, open, cx| {
+                    let _ = this.update(cx, |this, cx| this.toggle(key, open, cx));
+                });
+                work::draw(row, &self.entries, &self.opened, &toggle)
             }
             Item::Ask(id) => {
                 let card = self.asks.iter().find(|card| &card.read(cx).item.id == id);
@@ -296,14 +306,14 @@ impl Thread {
             }
             Item::Tail => self.tail(cx),
         };
-        let gap = match item {
-            _ if index == 0 => 26.,
-            Item::Row(Row::Step(_)) if step_before => 2.,
-            _ => 20.,
+        let gap = match index {
+            0 => 26.,
+            _ => near.unwrap_or(20.),
         };
         let id = match &item {
             Item::Row(row) => {
-                SharedString::from(format!("entry-{}", self.entries[row.range().start].seq))
+                let key = row.key(&self.entries[row.range().start]);
+                SharedString::from(format!("{key:?}"))
             }
             Item::Ask(id) => format!("ask-{id}").into(),
             Item::Tail => "now".into(),
@@ -358,89 +368,19 @@ impl Thread {
             Event::Notice { text } => notice(text).into_any_element(),
             Event::Error { text } => problem(text.clone()).into_any_element(),
             // These belong to a main agent's conversation.
-            Event::Plan { .. } | Event::Report { .. } | Event::Tool(_) => return None,
+            Event::Plan { .. } | Event::Report { .. } => return None,
+            // These have rows of their own, or none.
+            Event::Tool(_) | Event::Thought { .. } | Event::TurnEnded { .. } => return None,
         })
     }
 
-    fn step(&self, entries: &[Entry], cx: &mut Context<Self>) -> Option<AnyElement> {
-        let step = steps::step(entries)?;
-        let (seq, at) = (entries.first()?.seq, entries.last()?.at);
-        let openable = step.body != Body::Nothing;
-        let open = openable
-            && self
-                .opened
-                .get(&seq)
-                .copied()
-                .unwrap_or_else(|| step.starts_open());
-        let arrow = if open {
-            Glyph::ArrowDown
-        } else {
-            Glyph::ArrowRight
-        };
-        let line = row("step", false)
-            .aria_label(step.label.clone())
-            .gap(px(10.))
-            .min_h(px(34.))
-            .px(px(10.))
-            .text_color(TEXT_SUB)
-            .child(
-                arrow
-                    .draw(TEXT_SUB)
-                    .when(!openable, |arrow| arrow.invisible()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .gap(px(12.))
-                    .child(div().min_w_0().truncate().child(step.label.clone()))
-                    .children(outcome(&step)),
-            )
-            .child(match step.state {
-                ToolState::Running => spinner(ACCENT),
-                _ => div()
-                    .text_size(px(12.))
-                    .text_color(TEXT_MUTED)
-                    .child(ago(at))
-                    .into_any_element(),
-            })
-            .when(!openable, |line| line.cursor_default().tab_stop(false))
-            .when(openable, |line| {
-                line.role(Role::Button)
-                    .aria_expanded(open)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.opened.insert(seq, !open);
-                        // Opening something is a wish to read it, not to be carried off.
-                        this.list.pause_following_tail();
-                        this.remeasure(seq);
-                        cx.notify();
-                    }))
-            });
-        let step = div().mx(px(-10.)).child(line).when(open, |shown| {
-            shown.child(
-                div()
-                    .ml(px(30.))
-                    .mr(px(10.))
-                    .mt(px(4.))
-                    .mb(px(10.))
-                    .child(step_body(&step.body)),
-            )
-        });
-        Some(step.into_any_element())
-    }
-
-    fn remeasure(&self, seq: i64) {
-        let starts_here = |item: &Item| match item {
-            Item::Row(row) => self
-                .entries
-                .get(row.range().start)
-                .is_some_and(|entry| entry.seq == seq),
-            _ => false,
-        };
-        if let Some(index) = self.items.iter().position(starts_here) {
-            self.list.remeasure_items(index..index + 1);
-        }
+    /// Opens or closes a line of the log.
+    fn toggle(&mut self, key: Key, open: bool, cx: &mut Context<Self>) {
+        self.opened.insert(key, open);
+        self.turned = Some(key);
+        // Opening something is a wish to read it, not to be carried off.
+        self.list.pause_following_tail();
+        cx.notify();
     }
 
     /// The end of the log: the words being written, or what holds things up.
@@ -466,7 +406,9 @@ impl Thread {
             );
         }
         let never_started = self.entries.is_empty();
-        let told = matches!(self.entries.last().map(|entry| &entry.event), Some(Event::Error { text }) if Some(text) == task.error.as_ref());
+        let mut said = self.entries.iter().rev().map(|entry| &entry.event);
+        let last = said.find(|event| !matches!(event, Event::TurnEnded { .. }));
+        let told = matches!(last, Some(Event::Error { text }) if Some(text) == task.error.as_ref());
         let error = task
             .error
             .clone()
@@ -483,20 +425,7 @@ impl Thread {
                 end.child(prose("partial", live.partial.clone()))
             })
             .when(live.busy, |end| {
-                let doing = if live.activity.is_empty() {
-                    "Working"
-                } else {
-                    &live.activity
-                };
-                end.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .text_color(TEXT_SUB)
-                        .child(spinner(ACCENT))
-                        .child(div().flex_1().min_w_0().truncate().child(doing.to_string())),
-                )
+                end.children(work::doing(&live.activity, &self.entries))
             })
             .when_some(error, |end, error| end.child(problem(error)));
         Some(end.into_any_element())
@@ -781,88 +710,6 @@ fn problem(text: String) -> Div {
         .gap(px(10.))
         .child(div().pt(px(3.)).child(Glyph::Failed.draw(RED)))
         .child(div().flex_1().min_w_0().text_color(TEXT_SOFT).child(text))
-}
-
-/// How a step ended, beside its name.
-fn outcome(step: &Step) -> Vec<AnyElement> {
-    let word = |text: String, color| {
-        div()
-            .flex_none()
-            .text_color(color)
-            .child(text)
-            .into_any_element()
-    };
-    let mut parts = Vec::new();
-    if let Some((added, removed)) = step.size() {
-        parts.push(change_size(added, removed).into_any_element());
-    }
-    if let Some((passed, failed)) = step.tests {
-        if passed > 0 || failed == 0 {
-            parts.push(word(format!("{passed} passed"), GREEN));
-        }
-        if failed > 0 {
-            parts.push(word(format!("{failed} failed"), RED));
-        }
-    } else if step.state == ToolState::Failed {
-        parts.push(word("Failed".into(), RED));
-    }
-    parts
-}
-
-fn step_body(body: &Body) -> AnyElement {
-    let output = |text: &str| {
-        div()
-            .id("output")
-            .px(px(14.))
-            .py(px(10.))
-            .bg(CODE)
-            .border_1()
-            .border_color(LINE)
-            .rounded(px(8.))
-            .overflow_x_scroll()
-            .restrict_scroll_to_axis()
-            .whitespace_nowrap()
-            .children(
-                text.lines()
-                    .map(|line| div().min_h(px(20.)).child(line.to_string()))
-                    .collect::<Vec<_>>(),
-            )
-    };
-    let lines = div()
-        .flex()
-        .flex_col()
-        .text_color(TEXT_MUTED)
-        .font_family(MONO)
-        .text_size(px(12.))
-        .line_height(px(21.));
-    match body {
-        Body::Nothing => div().into_any_element(),
-        Body::Lines(all) => lines
-            .children(
-                all.iter()
-                    .map(|line| div().truncate().child(line.to_string())),
-            )
-            .into_any_element(),
-        Body::Files(files) => div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .children(files.iter().enumerate().map(|(index, file)| {
-                div()
-                    .when(files.len() > 1, |part| {
-                        part.child(mono(file.path.clone()).text_color(TEXT_MUTED).pb(px(4.)))
-                    })
-                    .child(framed_diff(index, file))
-            }))
-            .into_any_element(),
-        Body::Output { command, text } => lines
-            .gap(px(8.))
-            .when(!command.is_empty(), |shown| {
-                shown.child(div().child(command.to_string()))
-            })
-            .when(!text.is_empty(), |shown| shown.child(output(text)))
-            .into_any_element(),
-    }
 }
 
 /// Why a task has not started.

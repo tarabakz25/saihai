@@ -4,6 +4,7 @@ use super::theme::Color;
 use gpui_kit::*;
 use saihai_core::model::AgentKind;
 use std::borrow::Cow;
+use std::time::Duration;
 
 macro_rules! glyphs {
     ($($name:ident $size:literal $stroke:literal $path:literal;)+) => {
@@ -107,6 +108,18 @@ const LOGOS: [(&str, &[u8]); 2] = [
     ),
 ];
 
+/// Turns an icon for as long as it is shown.
+pub fn turning(icon: Svg) -> AnyElement {
+    icon.with_animation(
+        "turning",
+        Animation::new(Duration::from_millis(1000)).repeat(),
+        |icon, turn| icon.with_transformation(Transformation::rotate(percentage(turn))),
+    )
+    .into_any_element()
+}
+
+gpui_kit::assets::icon_assets!(MoreIcons, [Brain, Pencil, Terminal, Wrench]);
+
 /// An agent's logo, in the color its maker gives it on a dark ground.
 pub fn agent_logo(agent: AgentKind, size: f32) -> Svg {
     let (logo, color) = match agent {
@@ -129,7 +142,10 @@ impl AssetSource for Assets {
             return Ok(Some(Cow::Borrowed(*logo)));
         }
         let Some(glyph) = Glyph::ALL.iter().find(|glyph| glyph.asset() == path) else {
-            return gpui_kit::assets::Assets.load(path);
+            return match MoreIcons.load(path)? {
+                Some(icon) => Ok(Some(icon)),
+                None => gpui_kit::assets::Assets.load(path),
+            };
         };
         let (size, stroke, lines) = glyph.drawing();
         let fill = if size == 10 { "white" } else { "none" };

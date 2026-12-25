@@ -765,6 +765,8 @@ fn main() -> Result<()> {
         },
     )?;
     link("t-sync", "sample/agent-app", 42, LinkRelation::Source)?;
+    let think = |text: &str| Event::Thought { text: text.into() };
+    let look = |id: &str, title: &str, kind: &str| tool(id, title, kind, "", vec![]);
     let log = |event: Event| store.append("session-t-sync", &event);
     log(Event::Agent { text: "更新日時とETagを使えば、変わったものだけを取れます。先に取得処理を書き、そのあと保存につなぎます。".into() })?;
     for (n, path) in [
@@ -792,6 +794,11 @@ fn main() -> Result<()> {
         "",
         vec![sync_diff()],
     ))?;
+    log(think(
+        "**Checking the build**\n\nThe module is new, so `lib.rs` has to name it. I build first, and run the tests after that.",
+    ))?;
+    log(look("b1", "git status --short", "execute"))?;
+    log(look("b2", "cargo build", "execute"))?;
     log(tool(
         "x1",
         "cargo test sync",
@@ -907,11 +914,22 @@ fn main() -> Result<()> {
         text: "変換中のEnterで送信されてしまうのを直して".into(),
         refs: vec![],
     })?;
+    main(think(
+        "Enter is handled where the key arrives, so I look there first.",
+    ))?;
+    main(look("m1", "Load skill: create-issue", "other"))?;
+    main(look("m2", "Read src/input.rs", "read"))?;
+    main(look("m3", "Read tests/input.rs", "read"))?;
+    main(look("m4", "Find `src/**/*.rs`", "search"))?;
+    main(look("m5", "saihai: propose_plan", "other"))?;
     main(Event::Agent {
         text: "入力欄の修正を1つのタスクで始めます。".into(),
     })?;
     main(Event::Plan {
         plan_id: "plan-ime".into(),
+    })?;
+    main(Event::TurnEnded {
+        began: now() - 54_000,
     })?;
     main(Event::Human {
         text: "まとめて進めて".into(),

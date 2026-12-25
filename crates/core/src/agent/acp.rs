@@ -57,7 +57,8 @@ impl AcpLauncher {
             .envs(adapter.env)
             .envs(env);
         Ok(match kind {
-            AgentKind::Claude => config,
+            // Recent models keep their thoughts to themselves unless asked.
+            AgentKind::Claude => config.env("CLAUDE_CODE_THINKING_DISPLAY", "summarized"),
             AgentKind::Codex => config.env("NO_BROWSER", "1"),
         })
     }
@@ -742,7 +743,12 @@ fn translate(
             ContentBlock::Text(text) => Some(AgentEvent::Text(text.text)),
             _ => None,
         },
-        SessionUpdate::AgentThoughtChunk(_) => Some(AgentEvent::Thinking),
+        SessionUpdate::AgentThoughtChunk(chunk) => {
+            Some(AgentEvent::Thinking(match chunk.content {
+                ContentBlock::Text(text) => text.text,
+                _ => String::new(),
+            }))
+        }
         SessionUpdate::ToolCall(call) => {
             let mut tools = tools.lock();
             let tool = merge(&mut tools, ToolCallUpdate::from(call), cwd);

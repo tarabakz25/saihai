@@ -677,6 +677,10 @@ pub enum Event {
     Agent {
         text: String,
     },
+    /// What went through the agent's mind, as far as it says so.
+    Thought {
+        text: String,
+    },
     Tool(ToolUse),
     Plan {
         plan_id: String,
@@ -690,6 +694,10 @@ pub enum Event {
     },
     Error {
         text: String,
+    },
+    /// The agent stopped working on what it was last told, begun at this time.
+    TurnEnded {
+        began: Millis,
     },
 }
 

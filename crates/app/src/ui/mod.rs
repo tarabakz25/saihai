@@ -5,5 +5,7 @@ pub mod glyph;
 pub mod log;
 pub mod parts;
 pub mod slash;
+pub mod steps;
 pub mod theme;
+pub mod work;
 pub mod writing;
