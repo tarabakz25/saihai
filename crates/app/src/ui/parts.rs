@@ -1,14 +1,16 @@
 //! Small pieces shared by the screens.
 
 use super::glyph::{Glyph, agent_logo, icon};
+use super::prose::Prose;
 use super::theme::*;
 use crate::state::{State, ToggleDetails, ToggleSidebar};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::text::TextView;
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use saihai_core::model::{Task, *};
+use std::cell::Cell;
+use std::rc::Rc;
 
 // ---- Buttons ----
 
@@ -48,6 +50,35 @@ pub fn icon_button(
         .size(px(32.))
         .accessibility_label(label.clone())
         .tooltip(label)
+}
+
+/// Sends the text it stands beside. `ready` is false while there is nothing to
+/// send.
+pub fn send_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    ready: bool,
+    cx: &App,
+) -> Button {
+    let label = label.into();
+    Button::new(id)
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .color(SEND.into())
+                .hover(SEND.alpha(0.85))
+                .active(SEND.alpha(0.7))
+                .foreground(white()),
+        )
+        // The variant alone would only be tinted.
+        .bg(SEND)
+        .accessibility_label(label.clone())
+        .tooltip(label)
+        .icon(Glyph::Send.kit().size(px(16.)).text_color(white()))
+        .size(px(32.))
+        .p_0()
+        .rounded(px(16.))
+        .disabled(!ready)
+        .opacity(if ready { 1. } else { 0.45 })
 }
 
 /// `busy` keeps a button from being pressed twice while its work is under way.
@@ -137,6 +168,26 @@ pub fn fact(label: impl Into<SharedString>, value: impl IntoElement) -> Div {
         .child(div().min_w_0().truncate().child(value))
 }
 
+/// Goes on top of a list, to keep its scrollbar true. A list forgets the
+/// heights of its entries when its width changes, and what it has not drawn
+/// yet would count for nothing: the bar would stand near the end all along.
+/// `each` is about how high an entry is, `width` what the list had last.
+pub fn keep_heights(list: &ListState, each: Pixels, width: &Rc<Cell<Pixels>>) -> impl IntoElement {
+    let (list, width) = (list.clone(), width.clone());
+    let measure = move |bounds: Bounds<Pixels>, _: &mut Window, _: &mut App| {
+        if width.replace(bounds.size.width) != bounds.size.width {
+            guess_heights(&list, each);
+        }
+    };
+    canvas(measure, |_, _, _, _| {}).absolute().size_full()
+}
+
+/// Gives the entries a list has not drawn yet a height.
+pub fn guess_heights(list: &ListState, each: Pixels) {
+    // Entries it has drawn keep theirs.
+    let _ = list.clone().with_uniform_item_height(each);
+}
+
 /// An agent's logo and name.
 pub fn agent(agent: AgentKind) -> Div {
     div()
@@ -180,8 +231,8 @@ pub fn mono(text: impl Into<SharedString>) -> Div {
 }
 
 /// Markdown written by an agent or a person. It can be selected and copied.
-pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> TextView {
-    TextView::markdown(id, text).selectable(true)
+pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Prose {
+    Prose::new(id, text)
 }
 
 /// The first line that says something, for places without room for more.
@@ -384,6 +435,12 @@ pub fn row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
         .focus_visible(|style| style.border_1().border_color(ACCENT))
         .when(selected, |row| row.bg(SELECTED).text_color(TEXT))
         .when(!selected, |row| row.hover(|style| style.bg(HOVER)))
+}
+
+/// Keeps a press to itself, for what lies on something that closes when it is
+/// pressed anywhere else.
+pub fn keep_press(_: &MouseDownEvent, _: &mut Window, cx: &mut App) {
+    cx.stop_propagation();
 }
 
 /// The state of checks, as a word in its color.

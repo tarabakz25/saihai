@@ -443,3 +443,110 @@ async fn reviewers_and_labels_change_on_github() {
     label(false).await.unwrap();
     w.until("no label", |s| !has(s)).await;
 }
+
+#[tokio::test]
+async fn boxes_are_ticked_on_github() {
+    let mut w = World::new().await;
+    let turn = w.spawn("Feature").await;
+    let number = w.finish(turn, "a.txt").await.pr_number.unwrap();
+    let start = "- [ ] one\r\n- [ ] two\r\n";
+    w.hub().change_pull(number, |pull| {
+        pull.body = start.into();
+        let said = "- [x] three".to_string();
+        pull.comments.push(("ann".into(), "OWNER".into(), said));
+    });
+    let passage = move |comment: Option<&str>| Passage {
+        repo: REPO.into(),
+        number,
+        comment: comment.map(Into::into),
+    };
+    let tick = |comment: Option<&str>, seen: &str, place: usize, checked: bool| {
+        let at = passage(comment);
+        let seen = seen.to_string();
+        w.run(move |e| async move { e.tick(&at, &seen, place..place + 3, checked).await })
+    };
+    w.run(|e| async move { e.load_pull(REPO, number).await })
+        .await
+        .unwrap();
+
+    // The second is pressed before the first is answered.
+    let once = "- [x] one\r\n- [ ] two\r\n";
+    let twice = "- [x] one\r\n- [x] two\r\n";
+    // In one task, which begins them in this order.
+    let both = w.run(move |e| async move {
+        let at = passage(None);
+        tokio::join!(
+            e.tick(&at, start, 2..5, true),
+            e.tick(&at, once, 13..16, true)
+        )
+    });
+    let (first, second) = both.await;
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(w.hub().pull(number).body, twice);
+    w.until("the saved copy", |s| {
+        s.item(REPO, number).unwrap().body == twice
+    })
+    .await;
+
+    tick(Some("issue-1"), "- [x] three", 2, false)
+        .await
+        .unwrap();
+    assert_eq!(w.hub().pull(number).comments[0].2, "- [ ] three");
+    let saved = w.engine().pull(REPO, number).unwrap();
+    assert_eq!(saved.comments[0].body, "- [ ] three");
+
+    // What somebody else wrote meanwhile stays, and is shown from then on.
+    w.hub()
+        .change_pull(number, |pull| pull.body = "- [ ] new".into());
+    let late = tick(None, twice, 2, false).await.unwrap_err();
+    assert!(late.to_string().contains("has changed"), "{late}");
+    assert_eq!(w.hub().pull(number).body, "- [ ] new");
+    w.until("the new text", |s| {
+        s.item(REPO, number).unwrap().body == "- [ ] new"
+    })
+    .await;
+    // Only a box can be ticked.
+    assert!(tick(None, "- [ ] new", 0, true).await.is_err());
+}
+
+#[tokio::test]
+async fn an_issue_knows_the_pull_requests_that_close_it() {
+    let w = World::new().await;
+    w.hub().change(|data| {
+        data.closed_by = vec![(7, 3, "Fix it", "MERGED"), (7, 4, "Fix it better", "OPEN")];
+    });
+    w.until("GitHub", |s| s.tools.github).await;
+    assert!(w.engine().linked_pulls(REPO, 7).is_empty());
+    let read = |number| w.run(move |e| async move { e.load_linked_pulls(REPO, number).await });
+    let found = read(7).await.unwrap();
+    let told: Vec<_> = found
+        .iter()
+        .map(|p| (p.repo.as_str(), p.number, p.title.as_str(), p.state))
+        .collect();
+    let merged = (REPO, 3, "Fix it", ItemState::Merged);
+    assert_eq!(told, [merged, (REPO, 4, "Fix it better", ItemState::Open)]);
+    // It is there right away the next time.
+    assert_eq!(w.engine().linked_pulls(REPO, 7), found);
+    let error = read(8).await.unwrap_err();
+    assert!(error.to_string().contains("Could not resolve"), "{error}");
+}
+
+#[tokio::test]
+async fn a_sync_somebody_asked_for_shows_until_it_is_done() {
+    let w = World::new().await;
+    w.sync();
+    let state = w.until("the sync to end", |s| {
+        !s.syncing
+            && s.sync
+                .get(REPO)
+                .is_some_and(|sync| sync.synced_at.is_some())
+    });
+    state.await;
+    w.hub()
+        .change(|data| data.stall.push("GET /repos/me/app/issues".into()));
+    w.sync();
+    w.until("the sync to show", |s| s.syncing).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    w.until("it to go on", |s| s.syncing).await;
+}

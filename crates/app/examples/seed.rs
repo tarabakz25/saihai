@@ -949,6 +949,7 @@ fn main() -> Result<()> {
     main(Event::Human {
         text: "変換中のEnterで送信されてしまうのを直して".into(),
         refs: vec![],
+        images: vec![],
     })?;
     main(Event::Agent {
         text: "入力欄の修正を1つのタスクで始めます。".into(),
@@ -959,6 +960,7 @@ fn main() -> Result<()> {
     main(Event::Human {
         text: "まとめて進めて".into(),
         refs,
+        images: vec![],
     })?;
     main(Event::Agent {
         text: "3つのタスクに分けました。触るファイルが重ならないので、同時に進めます。".into(),

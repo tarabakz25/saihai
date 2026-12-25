@@ -8,7 +8,7 @@ mod tools;
 mod worker;
 
 use crate::agent::{AcpLauncher, Launcher};
-use crate::github::{self, Github};
+use crate::github::{self, Github, linked_pulls_key};
 use crate::mcp::McpServer;
 use crate::model::*;
 use crate::store::Store;
@@ -102,6 +102,8 @@ pub struct Engine {
     sync_now: Notify,
     /// Set when everything should be refreshed, due or not.
     sync_all: AtomicBool,
+    /// Set while that is going on.
+    syncing: AtomicBool,
     /// Held while deciding what starts next, or what is reported.
     deciding: tokio::sync::Mutex<()>,
     /// One Git or pull request operation per task at a time.
@@ -201,6 +203,7 @@ impl Engine {
             visible: Mutex::default(),
             sync_now: Notify::new(),
             sync_all: AtomicBool::new(false),
+            syncing: AtomicBool::new(false),
             deciding: tokio::sync::Mutex::default(),
             task_locks: Mutex::default(),
             given: Mutex::default(),
@@ -358,6 +361,8 @@ impl Engine {
         }
         next.live = self.live.lock().clone();
         next.sync = self.sync.lock().clone();
+        next.syncing =
+            self.sync_all.load(Ordering::Relaxed) || self.syncing.load(Ordering::Relaxed);
         next.github = self.inbox.lock().clone();
         next.options = self.options.lock().clone();
         next.commands = self.commands.lock().clone();
@@ -592,7 +597,27 @@ impl Engine {
         }
         // Only goes when it is empty.
         let _ = std::fs::remove_dir(self.home.join("worktrees").join(id));
+        let _ = std::fs::remove_dir_all(self.images_of(id));
         Ok(())
+    }
+
+    /// Where a channel's images are kept.
+    fn images_of(&self, channel_id: &str) -> PathBuf {
+        self.home.join("images").join(channel_id)
+    }
+
+    /// Writes down what was attached to a message: agents read files, and the
+    /// original may be a screenshot that is gone in a minute.
+    fn keep_images(&self, channel_id: &str, images: Vec<NewImage>) -> Result<Vec<PathBuf>> {
+        let keep = |image: NewImage| {
+            let folder = self.images_of(channel_id).join(new_id());
+            std::fs::create_dir_all(&folder)?;
+            let path = folder.join(file_name(&image.name));
+            std::fs::write(&path, image.bytes)?;
+            Ok(path)
+        };
+        let kept: Result<_> = images.into_iter().map(keep).collect();
+        kept.context("the image could not be saved")
     }
 
     // ---- Talking to agents ----
@@ -604,9 +629,11 @@ impl Engine {
         channel_id: &str,
         text: &str,
         refs: Vec<RefSnapshot>,
+        images: Vec<NewImage>,
     ) -> Result<()> {
         let plan_first = plan_request(text).is_some();
-        self.message_main(channel_id, text, refs, plan_first).await
+        self.message_main(channel_id, text, refs, images, plan_first)
+            .await
     }
 
     async fn message_main(
@@ -614,20 +641,23 @@ impl Engine {
         channel_id: &str,
         text: &str,
         refs: Vec<RefSnapshot>,
+        images: Vec<NewImage>,
         plan_first: bool,
     ) -> Result<()> {
         ensure!(
-            !text.trim().is_empty() || !refs.is_empty(),
+            !text.trim().is_empty() || !refs.is_empty() || !images.is_empty(),
             "write a message first"
         );
         let _guard = self.deciding.lock().await;
         let channel = self.store.channel(channel_id)?;
+        let images = self.keep_images(channel_id, images)?;
         let (session, seed) = self.main_session(&channel)?;
         self.log(
             &session.id,
             &Event::Human {
                 text: text.to_string(),
                 refs: refs.clone(),
+                images: images.clone(),
             },
         );
         self.set_setting(
@@ -639,6 +669,9 @@ impl Engine {
         let mut references = Vec::new();
         for item in &refs {
             references.push(prompts::reference(item, &self.item_note(item)?));
+        }
+        if !images.is_empty() {
+            references.push(prompts::images_for_main(&images));
         }
         if self.is_command(channel_id, session.agent, text) {
             // What a new conversation has to know waits for the next message.
@@ -776,25 +809,32 @@ impl Engine {
     }
 
     /// The person's message to one task's agent. Interrupts what it is doing.
-    pub async fn message_task(&self, task_id: &str, text: &str) -> Result<()> {
-        ensure!(!text.trim().is_empty(), "write a message first");
+    pub async fn message_task(
+        &self,
+        task_id: &str,
+        text: &str,
+        images: Vec<NewImage>,
+    ) -> Result<()> {
+        ensure!(
+            !text.trim().is_empty() || !images.is_empty(),
+            "write a message first"
+        );
         let task = self.store.task(task_id)?;
-        self.instruct(
-            task_id,
-            Event::Human {
-                text: text.into(),
-                refs: vec![],
-            },
-            text,
-        )
-        .await?;
+        let images = self.keep_images(&task.channel_id, images)?;
+        let told = with_images(text, &images);
+        let event = Event::Human {
+            text: text.into(),
+            refs: vec![],
+            images,
+        };
+        self.instruct(task_id, event, &told).await?;
         self.note(
             &task.channel_id,
             format!(
                 "The person wrote directly to task {} ({}): {}",
                 task.id,
                 task.title,
-                text.trim()
+                told.trim()
             ),
         );
         self.data_changed();
@@ -873,7 +913,7 @@ impl Engine {
                     },
                 );
                 if !instructions.trim().is_empty() {
-                    self.message_task(&task.id, &instructions).await?;
+                    self.message_task(&task.id, &instructions, vec![]).await?;
                 }
             }
             (AttentionBody::Question { .. }, Resolution::Answer(answer), Some(task)) => {
@@ -882,6 +922,7 @@ impl Engine {
                 let event = Event::Human {
                     text: answer.clone(),
                     refs: vec![],
+                    images: vec![],
                 };
                 self.instruct(&task.id, event, &format!("The person answers: {answer}"))
                     .await?;
@@ -903,7 +944,7 @@ impl Engine {
                 }
                 let plan_first = self.setting(&format!("plan_first:{}", item.channel_id));
                 let plan_first = plan_first.is_some_and(|v| !v.is_empty());
-                self.message_main(&item.channel_id, &instructions, vec![], plan_first)
+                self.message_main(&item.channel_id, &instructions, vec![], vec![], plan_first)
                     .await?;
             }
             (
@@ -923,6 +964,7 @@ impl Engine {
                     Event::Human {
                         text: instructions.clone(),
                         refs: vec![],
+                        images: vec![],
                     }
                 };
                 self.instruct(
@@ -1073,7 +1115,7 @@ impl Engine {
                 None => body.to_string(),
             };
             self.spawn(|engine| async move {
-                if let Err(error) = engine.message_task(&task.id, &text).await {
+                if let Err(error) = engine.message_task(&task.id, &text, vec![]).await {
                     tracing::error!(%error, "could not pass a comment on");
                 }
             });
@@ -1082,6 +1124,51 @@ impl Engine {
         if let Err(error) = self.load_pull(repo, number).await {
             tracing::warn!(%error, "could not read a pull request after commenting");
         }
+        Ok(())
+    }
+
+    /// Ticks or clears a box in a text on GitHub. `seen` is the text the
+    /// person pressed it in; a newer one is never overwritten.
+    pub async fn tick(
+        &self,
+        at: &Passage,
+        seen: &str,
+        marker: std::ops::Range<usize>,
+        checked: bool,
+    ) -> Result<()> {
+        let wanted = with_box(seen, marker, checked).context("there is no box there")?;
+        // Each change starts from the one before it.
+        let lock = self.task_lock(&format!("text:{}#{}", at.repo, at.number));
+        let _guard = lock.lock().await;
+        let github = self.github()?;
+        let there = github.text(at).await?;
+        if there != seen {
+            self.keep_text(at, there)?;
+            bail!("the text has changed on GitHub since; look at it again");
+        }
+        github.set_text(at, &wanted).await?;
+        self.keep_text(at, wanted)
+    }
+
+    /// Changes the saved copy of a text.
+    fn keep_text(&self, at: &Passage, body: String) -> Result<()> {
+        match &at.comment {
+            None => {
+                if let Some(mut item) = self.store.item(&at.repo, at.number)? {
+                    item.body = body;
+                    self.store.save_items(&[item])?;
+                }
+            }
+            Some(id) => {
+                if let Some(mut detail) = self.store.pull_detail(&at.repo, at.number)?
+                    && let Some(comment) = detail.comments.iter_mut().find(|c| c.id == *id)
+                {
+                    comment.body = body;
+                    self.store.save_pull_detail(&detail)?;
+                }
+            }
+        }
+        self.items_changed();
         Ok(())
     }
 
@@ -1095,6 +1182,20 @@ impl Engine {
         let detail = self.github()?.pull(repo, number).await?;
         self.items_changed();
         Ok(detail)
+    }
+
+    /// The pull requests linked to an issue, as they were read last.
+    pub fn linked_pulls(&self, repo: &str, number: u64) -> Vec<PullLink> {
+        let saved = self.store.cached(&linked_pulls_key(repo, number));
+        let links = saved.ok().flatten();
+        links
+            .and_then(|(_, links)| serde_json::from_str(&links).ok())
+            .unwrap_or_default()
+    }
+
+    /// Reads the pull requests linked to an issue from GitHub.
+    pub async fn load_linked_pulls(&self, repo: &str, number: u64) -> Result<Vec<PullLink>> {
+        self.github()?.linked_pulls(repo, number).await
     }
 
     /// People who can review in a repository, and the labels it has.
@@ -1155,8 +1256,12 @@ impl Engine {
     }
 
     pub fn sync_now(&self) {
+        if self.paused {
+            return;
+        }
         self.sync_all.store(true, Ordering::Relaxed);
         self.sync_now.notify_one();
+        self.changed.notify_one();
     }
 
     async fn connect_github(&self) {
@@ -1267,13 +1372,34 @@ impl Engine {
     }
 }
 
+/// A name that stays in its folder, and in one piece in a prompt.
+fn file_name(name: &str) -> String {
+    let odd = |c: char| c.is_control() || matches!(c, '/' | '`');
+    let name = name.replace(odd, "-");
+    match name.trim_start_matches('.').trim() {
+        "" => "image".into(),
+        name => name.into(),
+    }
+}
+
+/// What the person wrote, followed by the images they attached to it.
+fn with_images(text: &str, images: &[PathBuf]) -> String {
+    match (text.trim(), images) {
+        (_, []) => text.into(),
+        ("", images) => prompts::images(images),
+        (_, images) => format!("{text}\n\n{}", prompts::images(images)),
+    }
+}
+
 /// The last things written by the person or an agent, oldest first.
 fn last_said(entries: &[Entry], count: usize) -> Vec<String> {
     let mut said: Vec<String> = entries
         .iter()
         .rev()
         .filter_map(|entry| match &entry.event {
-            Event::Human { text, .. } => Some(format!("Person: {text}")),
+            Event::Human { text, images, .. } => {
+                Some(format!("Person: {}", with_images(text, images)))
+            }
             Event::Agent { text } => Some(format!("Agent: {text}")),
             _ => None,
         })

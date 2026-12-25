@@ -241,7 +241,7 @@ impl SlashMenu {
         if !menu.read(cx).is_open(cx) {
             return frame;
         }
-        let [up, down, enter, tab, escape] = std::array::from_fn(|_| menu.clone());
+        let [up, down, enter, tab, escape, outside] = std::array::from_fn(|_| menu.clone());
         frame
             .capture_action(move |_: &MoveUp, _, cx| {
                 up.update(cx, |menu, cx| menu.step(-1, cx));
@@ -264,6 +264,7 @@ impl SlashMenu {
                 escape.update(cx, |menu, cx| menu.close(cx));
                 cx.stop_propagation();
             })
+            .on_mouse_down_out(move |_, _, cx| outside.update(cx, |menu, cx| menu.close(cx)))
             .child(menu.clone())
     }
 }

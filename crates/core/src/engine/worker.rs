@@ -671,6 +671,14 @@ impl Engine {
         );
     }
 
+    /// Whether a path is an image the person gave to this channel's agents.
+    fn is_image_of(&self, channel_id: &str, path: &str) -> bool {
+        // Resolved, so that no `..` or link leads out of the folder.
+        let folder = self.images_of(channel_id).canonicalize();
+        let path = std::path::Path::new(path).canonicalize();
+        matches!((path, folder), (Ok(path), Ok(folder)) if path.starts_with(&folder) && path.is_file())
+    }
+
     /// Settles a permission request, or hands it to the person (`None`).
     fn judge(&self, session_id: &str, request: &PermissionRequest) -> Result<Option<bool>> {
         if request.own_tool {
@@ -682,6 +690,9 @@ impl Engine {
             return Ok(Some(reads || request.kind == "fetch"));
         };
         let task = self.store.task(task_id)?;
+        if request.kind == "read" && self.is_image_of(&task.channel_id, &request.subject) {
+            return Ok(Some(true));
+        }
         if task.read_only && matches!(request.kind.as_str(), "edit" | "delete" | "move") {
             return Ok(Some(false));
         }

@@ -13,7 +13,9 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use saihai_core::model::{Task, *};
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 /// Files with more lines than this start closed.
 const LARGE: usize = 600;
@@ -71,7 +73,19 @@ pub struct Changes {
     closed: HashSet<String>,
     /// Item 0 is the summary; the files follow.
     list: ListState,
+    width: Rc<Cell<Pixels>>,
+    /// About how high a file is.
+    each: Pixels,
     on_line: OnLine,
+}
+
+/// About how high an entry is, going by the lines of the open files.
+fn usual_height(files: &[FileDiff], closed: &HashSet<String>) -> Pixels {
+    const HEAD: usize = 60;
+    const LINE: usize = 20;
+    let open = files.iter().filter(|file| !closed.contains(&file.path));
+    let lines: usize = open.map(|file| file.patch.lines().count()).sum();
+    px((HEAD + lines * LINE / files.len().max(1)) as f32)
 }
 
 /// Generated files and the like, which would push the rest out of sight.
@@ -91,6 +105,8 @@ impl Changes {
             base: None,
             closed: HashSet::new(),
             list: ListState::new(1, ListAlignment::Top, px(400.)),
+            width: Rc::default(),
+            each: px(0.),
             on_line,
         }
     }
@@ -155,6 +171,8 @@ impl Changes {
                     Ok((files, base)) => {
                         this.closed = large(&files);
                         this.list.splice(1..2, files.len().max(1));
+                        this.each = usual_height(&files, &this.closed);
+                        guess_heights(&this.list, this.each);
                         (this.files, this.base) = (Files::Ready(files), base);
                     }
                     Err(error) => this.files = Files::Failed(format!("{error:#}")),
@@ -382,6 +400,7 @@ impl Render for Changes {
             .size_full()
             .relative()
             .child(list(self.list.clone(), item).size_full())
+            .child(keep_heights(&self.list, self.each, &self.width))
             .vertical_scrollbar(&self.list)
     }
 }

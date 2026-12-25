@@ -582,16 +582,22 @@ impl World {
         assert!(early.is_empty(), "unexpected turns: {early:#?}");
     }
 
+    /// What the main agent has not finished, as it is written down.
+    fn kept(&self) -> String {
+        let now = self.now();
+        let session = now.main_session(&self.channel.id).unwrap();
+        let key = format!("unfinished:{}", session.id);
+        self.engine().setting(&key).unwrap_or_default()
+    }
+
     /// Waits until a message is written down for the main agent.
     pub async fn until_kept(&self, text: &str) {
-        let session = self
-            .now()
-            .main_session(&self.channel.id)
-            .unwrap()
-            .id
-            .clone();
-        let kept = || self.engine().setting(&format!("unfinished:{session}"));
-        eventually(text, || kept().is_some_and(|kept| kept.contains(text))).await;
+        eventually(text, || self.kept().contains(text)).await;
+    }
+
+    /// Waits until the main agent has nothing left to do after a restart.
+    pub async fn until_done(&self) {
+        eventually("the end of the turn", || self.kept().is_empty()).await;
     }
 
     pub async fn send(&self, text: &str) {
@@ -599,8 +605,12 @@ impl World {
     }
 
     pub async fn send_with(&self, text: &str, refs: Vec<RefSnapshot>) {
+        self.send_all(text, refs, vec![]).await;
+    }
+
+    pub async fn send_all(&self, text: &str, refs: Vec<RefSnapshot>, images: Vec<NewImage>) {
         let (id, text) = (self.channel.id.clone(), text.to_string());
-        let sent = self.run(|e| async move { e.send_message(&id, &text, refs).await });
+        let sent = self.run(|e| async move { e.send_message(&id, &text, refs, images).await });
         sent.await.unwrap();
         self.until("a conversation", |s| {
             s.main_session(&self.channel.id).is_some()
@@ -621,8 +631,13 @@ impl World {
 
     /// The person writes to a task.
     pub async fn tell(&self, task: &Task, text: &str) -> anyhow::Result<()> {
+        self.show(task, text, vec![]).await
+    }
+
+    /// The person writes to a task, with images.
+    pub async fn show(&self, task: &Task, text: &str, images: Vec<NewImage>) -> anyhow::Result<()> {
         let (id, text) = (task.id.clone(), text.to_string());
-        self.run(|e| async move { e.message_task(&id, &text).await })
+        self.run(|e| async move { e.message_task(&id, &text, images).await })
             .await?;
         self.until("the task to go on", |s| {
             s.task(&task.id)
