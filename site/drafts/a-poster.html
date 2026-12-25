@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Saihai: give the order once</title>
+<meta name="description" content="A macOS app with a resident agent for each Git repository. It plans, runs Claude Code and Codex side by side, and opens the pull requests.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&display=swap" rel="stylesheet">
+<script src="fan.js"></script>
+<style>
+:root{--red:#d62a17;--ink:#160d0b;--white:#fff;--blush:#ffd9d2;color-scheme:light}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--white);color:var(--ink);font:17px/1.5 Archivo,"Helvetica Neue",Arial,sans-serif;overflow-x:clip;-webkit-font-smoothing:antialiased}
+h1,h2,h3,p,ol,ul,dl,dd{margin:0;padding:0}ol,ul{list-style:none}
+h1,h2{font-weight:850;font-stretch:118%;line-height:.94;letter-spacing:-.035em;text-wrap:balance}
+h2{font-size:clamp(40px,6.6vw,104px)}
+h3{font-size:clamp(24px,2.6vw,38px);font-weight:800;font-stretch:110%;line-height:1.05;letter-spacing:-.02em}
+a{color:inherit}
+:focus-visible{outline:3px solid currentColor;outline-offset:3px}
+.wrap{padding-inline:max(4vw,18px)}
+.btn{display:inline-flex;align-items:center;min-height:52px;padding:0 24px;border:0;background:var(--ink);color:#fff;font:inherit;font-weight:700;text-decoration:none;cursor:pointer;clip-path:polygon(0 0,100% 0,calc(100% - 14px) 100%,0 100%);transition:padding .35s cubic-bezier(.2,1.6,.4,1)}
+.btn:hover{padding-right:44px}.btn.white{background:#fff;color:var(--ink)}
+header{position:fixed;inset:0 0 auto;z-index:9;display:flex;align-items:center;gap:26px;height:66px;color:#fff;transition:transform .5s cubic-bezier(.2,1,.3,1),background .3s}header.on{background:var(--ink)}header.away{transform:translateY(-110%)}
+header a{text-decoration:none;font-weight:650;font-size:15px}header a:hover{text-decoration:underline;text-underline-offset:4px}
+header .home{display:flex;align-items:center;gap:10px;margin-right:auto;font-size:20px;font-weight:850;font-stretch:115%}
+header svg{width:42px;fill:currentColor;overflow:visible}
+
+/* First screen: the fan, then one blade fills the window. */
+.hero{height:210svh;background:var(--red)}
+.pin{position:sticky;top:0;height:100svh;overflow:hidden}
+.hero .pin{background:var(--red);color:#fff}
+.hero .fan{position:absolute;inset:0;width:100%;height:100%;cursor:pointer;touch-action:manipulation}
+.hero .blade{fill:#fff}.hero .grip{fill:var(--ink)}
+.hero .copy{position:relative;z-index:1;padding-top:clamp(86px,13svh,130px);pointer-events:none}
+.hero .copy>*{pointer-events:auto}
+h1{color:var(--ink);font-size:clamp(50px,9.4vw,158px);width:max-content;max-width:100%}
+h1 span{display:block;overflow:hidden;padding-bottom:.09em;margin-bottom:-.09em}
+h1 b{display:block;font-weight:inherit}
+.js h1 b{animation:rise 1s cubic-bezier(.16,1,.3,1) both}.js h1 span+span b{animation-delay:.1s}
+@keyframes rise{from{transform:translateY(105%) rotate(7deg);font-stretch:62%}to{transform:none;font-stretch:118%}}
+.lede{max-width:24.5em;margin-top:20px;font-size:clamp(17px,1.35vw,21px)}
+.hero .do{display:flex;flex-wrap:wrap;gap:12px;margin-top:24px}
+
+/* The story: a shut fan opens, turns into lanes and shuts again. */
+.story{height:620svh;margin-top:-35svh;position:relative}
+.story .pin{display:grid;grid-template-columns:minmax(300px,36%) 1fr;align-items:center}
+.caps{display:grid;padding-left:max(4vw,18px)}
+.caps li{grid-area:1/1;opacity:0;transform:translateY(46px);transition:opacity .25s,transform .6s cubic-bezier(.2,1.3,.4,1);visibility:hidden}
+.caps li.on{opacity:1;transform:none;visibility:visible}
+.caps h2{font-size:clamp(36px,4.7vw,76px)}.caps p{margin-top:18px;max-width:27em}
+#stage{width:100%;height:100%}
+#stage text{font:650 15px Archivo,sans-serif;fill:var(--ink)}#stage .state{font-weight:500}
+#stage text.stuck{fill:var(--red);font-weight:800}
+.ask{position:absolute;right:max(4vw,18px);top:14svh;width:min(430px,54vw);padding:20px 24px;background:var(--red);color:#fff;font-size:clamp(17px,1.6vw,22px);font-weight:650;line-height:1.35;transform-origin:100% 100%;min-height:104px}
+.ask i{display:inline-block;width:.5em;height:1.05em;background:#fff;vertical-align:-.17em;animation:blink 1s steps(2) infinite}
+@keyframes blink{50%{opacity:0}}
+
+/* Inbox: a hand of cards on one hinge. */
+.inbox{overflow:clip;background:var(--ink);color:#fff;padding-block:clamp(90px,13vw,190px)}
+.inbox .wrap{display:grid;grid-template-columns:1fr minmax(0,500px);gap:clamp(48px,8vw,130px);align-items:center}
+.inbox p.say{margin-top:24px;max-width:28em;color:#e5d6d2}
+.hand{position:relative;height:320px;margin-right:4%}
+.hand article{position:absolute;inset:0;display:flex;flex-direction:column;padding:26px;background:#fff;color:var(--ink);transform-origin:-12% 118%;transform:rotate(calc(var(--n)*6.5deg)) scale(calc(1 - var(--n)*.02));transition:transform .75s cubic-bezier(.2,1.35,.35,1),background .4s}
+.hand article:nth-of-type(even){background:var(--blush)}
+.hand article.gone{transform:rotate(-125deg);pointer-events:none;transition:transform .8s cubic-bezier(.6,-.2,.8,.4),visibility 0s .8s;visibility:hidden}
+.hand small{font-size:15px;color:#6b5550}
+.hand h3{margin:8px 0 14px}.hand code{display:block;padding:10px 12px;background:var(--ink);color:#fff;font:14px/1.5 ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+.hand .do{display:flex;flex-wrap:wrap;gap:10px;margin-top:auto}
+.hand button{min-height:46px;padding:0 18px;border:2px solid var(--ink);background:none;color:var(--ink);font:inherit;font-weight:700;cursor:pointer}
+.hand button:first-child{background:var(--red);border-color:var(--red);color:#fff}
+.clear{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:14px;text-align:center}
+.clear svg{width:190px;fill:#fff;overflow:visible}.clear button{border-color:#fff;color:#fff!important;background:none!important}
+
+/* Who does what: three long rows that slide in with the scroll. */
+.roles{padding-block:clamp(80px,11vw,170px);overflow:hidden}
+.roles li{display:grid;grid-template-columns:2fr 1fr;gap:12px 6vw;align-items:center;padding-block:clamp(26px,3.6vw,54px);border-top:3px solid var(--ink)}
+.roles li:last-child{background:var(--red);color:#fff;margin-inline:calc(max(4vw,18px)*-1);padding-inline:max(4vw,18px);border:0}
+.roles strong{display:block;font-size:clamp(44px,8vw,132px);font-weight:900;line-height:.9;letter-spacing:-.045em;white-space:nowrap;font-stretch:var(--w,118%)}
+.roles p{max-width:32em}
+
+.need{background:var(--blush);padding-block:clamp(80px,10vw,150px)}
+.need dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:36px 5vw;margin-top:clamp(36px,5vw,72px)}
+.need dt{font-weight:800;font-size:21px;font-stretch:110%;margin-bottom:6px}
+.js .rise{opacity:0;transform:translateY(50px) rotate(2.5deg);transform-origin:0 100%;transition:.9s cubic-bezier(.16,1,.3,1);transition-delay:calc(var(--i,0)*70ms)}.js .rise.in{opacity:1;transform:none}
+
+.get{position:relative;background:var(--red);color:#fff;padding-block:clamp(90px,12vw,180px) 0;overflow:hidden}
+.cmd{display:flex;flex-wrap:wrap;margin-top:34px;max-width:900px;background:var(--ink)}
+.cmd code{flex:1 1 380px;padding:18px 20px;font:15px/1.6 ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+.cmd button{flex:none;min-width:130px;min-height:56px;border:0;background:#fff;color:var(--ink);font:inherit;font-weight:800;cursor:pointer}
+.get p{max-width:36em;margin-top:18px}
+#last{display:block;width:min(1200px,118vw);margin:0 auto -6vw;overflow:visible;pointer-events:none}
+#last .blade{fill:#fff}#last .grip{fill:var(--ink)}
+footer{background:var(--ink);color:#e5d6d2;font-size:15px;padding-block:28px;display:flex;flex-wrap:wrap;gap:10px 28px;position:relative}
+footer p{margin-right:auto;max-width:46em}
+
+@media(max-width:820px){
+ header nav a:not(:last-child){display:none}
+ .story .pin{grid-template-columns:1fr;grid-template-rows:auto 1fr;padding-top:84px;gap:10px}
+ .caps{padding-inline:18px}.caps li{min-height:190px}.caps p{margin-top:10px;font-size:16px}
+ .ask{top:auto;bottom:9svh;width:calc(100% - 36px)}
+ .inbox .wrap,.roles li{grid-template-columns:1fr}.hand{margin-right:12%;height:390px;margin-bottom:50px}
+}
+header nav{display:flex;gap:26px}
+.still *{animation:none!important;transition:none!important}.still .hero{height:100svh}.still .story{margin:0}.still .rise{opacity:1;transform:none}
+</style>
+</head>
+<body>
+<header class="wrap"><a class="home" href="#top"><svg viewBox="-190 -225 420 300" id="nav" aria-hidden="true"></svg>Saihai</a>
+<nav><a href="#how">How it works</a><a href="#inbox">Inbox</a><a href="#install">Install</a><a href="https://github.com/tarabakz25/saihai">GitHub</a></nav></header>
+
+<section class="hero" id="top"><div class="pin">
+ <svg class="fan" aria-label="A folding fan. Press it to flick it shut and open." role="img"><g></g></svg>
+ <div class="copy wrap">
+  <h1><span><b>Give the</b></span><span><b>order once.</b></span></h1>
+  <p class="lede">Saihai is a macOS app that puts a resident agent on each Git repository. Tell it what you want. It plans the work, runs Claude Code and Codex side by side, and opens the pull requests.</p>
+  <div class="do"><a class="btn" href="#install">Install Saihai</a><a class="btn white" href="https://github.com/tarabakz25/saihai">See the source</a></div>
+ </div>
+</div></section>
+
+<section class="story" id="how"><div class="pin">
+ <ol class="caps">
+  <li class="on"><h2>Say it in plain words.</h2><p>Each repository is a channel, and one main agent lives there. Write to it as you would to a colleague. Type # to attach an issue or a pull request.</p></li>
+  <li><h2>It opens into a plan.</h2><p>The main agent splits the request into tasks. A single task starts at once. Two or more, and the plan comes to you first.</p></li>
+  <li><h2>Every task gets its own lane.</h2><p>Each one that changes code has its own agent, branch and Git worktree. Three run at a time unless you change it, and tasks that touch the same files take turns.</p></li>
+  <li><h2>One gets stuck. You hear about it.</h2><p>The others keep moving. When an agent needs a permission or an answer, that one question goes to your Inbox.</p></li>
+  <li><h2>It closes as pull requests.</h2><p>Saihai commits, pushes and opens them. If CI fails, the same agent gets two tries at a fix. Merging is up to you.</p></li>
+ </ol>
+ <svg id="stage" aria-hidden="true"></svg>
+ <div class="ask" aria-hidden="true"><span></span><i></i></div>
+</div></section>
+
+<section class="inbox" id="inbox"><div class="wrap">
+ <div><h2>You only see what needs you.</h2><p class="say">Permissions, questions, plans and CI failures that won’t go away all land in one Inbox. Clear these four and see how it feels. They are samples.</p></div>
+ <div class="hand" id="hand"></div>
+</div></section>
+
+<section class="roles wrap"><ol>
+ <li><strong>Main agent</strong><p>Reads the repository, makes the tasks and reports back in one message. It can’t change files: Saihai turns those requests down.</p></li>
+ <li><strong>Task agents</strong><p>Claude Code or Codex. Each writes in its own worktree and asks before it does more, such as running a command.</p></li>
+ <li><strong>You</strong><p>Approve and merge. Saihai gives agents no way to do either.</p></li>
+</ol></section>
+
+<section class="need wrap"><h2>Before you install</h2><dl>
+ <div class="rise"><dt>What it runs on</dt><dd>macOS 12 or later, on Apple silicon or Intel, with git, and Node.js 22 or later with npm.</dd></div>
+ <div class="rise" style="--i:1"><dt>The agents are yours</dt><dd>Install and sign in to Claude Code 2.1.327 or later, Codex 0.166.0 or later, or both. Usage comes out of your own plans, and faster when several agents run.</dd></div>
+ <div class="rise" style="--i:2"><dt>GitHub is optional</dt><dd>With the GitHub CLI signed in, you get issues and pull requests. Without it, finished work merges into your local branch.</dd></div>
+ <div class="rise"><dt>Use it on repositories you trust</dt><dd>A worktree keeps work apart, but it is not a sandbox. Commands you allow run with your own permissions.</dd></div>
+ <div class="rise" style="--i:1"><dt>Your records stay on the Mac</dt><dd>Channels, tasks and conversations sit in a local SQLite file, unencrypted. What you tell an agent goes to its provider.</dd></div>
+ <div class="rise" style="--i:2"><dt>It is early</dt><dd>Version 0.1.0, made by one developer. Apple has not notarized it, so read the install script first if you like.</dd></div>
+</dl></section>
+
+<section class="get" id="install"><div class="wrap">
+ <h2>Pick it up.</h2>
+ <div class="cmd"><code>curl -fsSL https://raw.githubusercontent.com/tarabakz25/saihai/main/scripts/install.sh | sh</code><button data-copy>Copy</button></div>
+ <p>This checks the download and puts Saihai in Applications. You can <a href="https://github.com/tarabakz25/saihai/blob/main/scripts/install.sh">read the script</a> or <a href="https://github.com/tarabakz25/saihai/releases/latest">download the dmg</a>.</p>
+ </div><svg id="last" viewBox="-200 -240 440 260" aria-hidden="true"></svg>
+</section>
+<footer class="wrap"><p>MIT licensed. Unofficial: not affiliated with Anthropic, OpenAI or GitHub.</p><a href="https://github.com/tarabakz25/saihai">GitHub</a><a href="https://github.com/tarabakz25/saihai/releases">Releases</a></footer>
+
+<script>{
+const css = getComputedStyle(document.documentElement), RED = css.getPropertyValue("--red"), INK = "#160d0b";
+$("#nav").innerHTML = $("#last").innerHTML = fanMarkup();
+reveal(); copyButtons(() => { flick(last); });
+
+// ---- first screen
+const hero = $(".hero"), fan = $(".hero .fan"), g = $("g", fan);
+g.innerHTML = fanMarkup();
+const lag = (n, k0, d) => Array.from({ length: 6 }, (_, k) => new Spring(n, k0 - k * 9, d));
+const blades = lag(0, 130, 9), tilt = new Spring(-60, 60, 9);
+let aim = 1, held = false;
+const flick = (set) => { set.forEach((s, k) => { s.to = 0; setTimeout(() => (s.to = 1), 260 + (5 - k) * 45); }); };
+setTimeout(() => { tilt.to = 0; blades.forEach((s, k) => setTimeout(() => (s.to = 1), (5 - k) * 70)); }, 250);
+hero.addEventListener("pointermove", (e) => { if (e.pointerType === "mouse") aim = mix(.86, 1.1, e.clientX / innerWidth); });
+fan.addEventListener("click", () => { flick(blades); tilt.v = 260; });
+whileSeen(hero, (dt, now) => {
+  const w = innerWidth, h = $(".pin", hero).clientHeight, p = Fan.still ? 0 : through(hero), z = ramp(p, .08, .82);
+  const small = w < 820, s0 = small ? w / 330 : Math.min(w / 560, h / 305);
+  const s = s0 * Math.pow(26, z), r = 118 * s, a = 90 * Math.PI / 180;
+  // The point that the zoom heads for lies inside the upright blade.
+  const x0 = small ? w * .44 : w * .7, y0 = h * (small ? .99 : 1) - (small ? 34 : 12) * s0 * .4;
+  const cx = mix(x0, w / 2, Math.min(1, z * 1.6)), cy = mix(y0, h / 2 + Math.sin(a) * r, Math.min(1, z * 1.6));
+  g.setAttribute("transform", `translate(${cx} ${cy}) scale(${s}) rotate(${tilt.step(dt) * (1 - z) - 0})`);
+  const o = blades.map((b, k) => b.step(dt) * mix(aim, 1, z) + Math.sin(now * 1.3 + k * .7) * .008);
+  turnBlades(g, (k) => mix(o[k], 1, z));
+  const copy = $(".copy", hero);
+  copy.style.opacity = 1 - ramp(p, .05, .35); copy.style.transform = `translateY(${-p * 260}px)`;
+  copy.style.visibility = p > .4 ? "hidden" : "";
+});
+
+// ---- the story
+const story = $(".story"), stage = $("#stage"), caps = $$(".caps li"), ask = $(".ask"), say = $("span", ask);
+const TASKS = ["Sync changes from GitHub", "Add the search index", "Show test results in reports", "Speed up the list", "Fix the table overflow", "Update the changelog"];
+const WORDS = "Take #42, #45 and #48, speed up the list, fix the table, and update the changelog.";
+// When each lane starts and ends. The second one waits for an answer on the way.
+const SPAN = [[.42, .56], [.42, .8], [.42, .62], [.56, .72], [.62, .77], [.73, .8]], STOP = [.55, .72];
+stage.innerHTML = `<path class="grip" d="${Fan.grip}" fill="${INK}"/>` + TASKS.map((t) => `<g><path/><rect height="0"/><text class="name">${t}</text><text class="state"></text></g>`).join("");
+const lanes = $$("g", stage).map((el) => ({ el, body: $("path", el), fill: $("rect", el), name: $(".name", el), state: $(".state", el) }));
+// Each blade turned to lie along the x axis.
+const flat = Fan.blades.map(({ a, p }) => { const c = Math.cos(a * Math.PI / 180), s = Math.sin(a * Math.PI / 180); return p.map(([x, y]) => [x * c - y * s, x * s + y * c]); });
+const tell = (p) => {
+  const W = stage.clientWidth, H = stage.clientHeight, small = innerWidth < 820;
+  const open = ramp(p, .14, .32) - ramp(p, .9, .99), lane = ramp(p, .34, .43) - ramp(p, .82, .9);
+  const s = Math.min(W / 460, H / 330), cx = W * .46, cy = H * .5 + 78 * s;
+  const x0 = small ? 52 : 172, x1 = W - (small ? 18 : W * .08), gap = Math.min(H / 7.2, 104), th = gap * .34, y0 = H / 2 - gap * 2.6;
+  lanes.forEach((l, k) => {
+    const turn = mix(mix(Fan.gripAngle, Fan.blades[k].a, open), 0, lane) * Math.PI / 180, c = Math.cos(turn), n = Math.sin(turn);
+    const px = mix(cx, x0, lane), py = mix(cy, y0 + k * gap, lane), rect = [[0, 0], [x1 - x0, 0], [x1 - x0, th], [0, th]];
+    const pts = flat[k].map(([x, y], i) => { const X = mix(x * s, rect[i][0], lane), Y = mix(y * s, rect[i][1], lane); return [px + X * c + Y * n, py - X * n + Y * c]; });
+    l.body.setAttribute("d", "M" + pts.map((q) => q.map((v) => v.toFixed(1)).join(" ")).join("L") + "Z");
+    const [a, b] = SPAN[k], stuck = k === 1 && p > STOP[0] && p < STOP[1];
+    const f = k === 1 ? .58 * clamp((p - a) / (STOP[0] - a)) + .42 * clamp((p - STOP[1]) / (b - STOP[1])) : clamp((p - a) / (b - a));
+    const shown = p > .8 ? clamp(lane * 14 - 13) : clamp(lane * 3 - 2);
+    l.body.setAttribute("fill", lane > .02 && f < 1 ? `color-mix(in srgb, ${INK}, #f3e6e3 ${Math.round(ramp(lane, .3, 1) * 100)}%)` : INK);
+    for (const [key, v] of Object.entries({ x: x0, y: y0 + k * gap, width: Math.max(0, (x1 - x0) * f), height: th, opacity: shown, fill: stuck ? RED : INK })) l.fill.setAttribute(key, v);
+    l.name.setAttribute("x", x0); l.name.setAttribute("y", y0 + k * gap - 9); l.name.setAttribute("opacity", shown);
+    l.state.setAttribute("x", x1); l.state.setAttribute("text-anchor", "end"); l.state.setAttribute("y", y0 + k * gap - 9); l.state.setAttribute("opacity", shown);
+    l.state.textContent = f >= 1 ? `Pull request #${131 + k}` : stuck ? "Needs you" : p >= a ? "Running" : "Waiting";
+    l.state.classList.toggle("stuck", stuck);
+    l.el.setAttribute("transform", stuck ? `translate(${Math.sin(p * 900) * 4} 0)` : "");
+  });
+  // The grip stands upright beside the lanes, then lies down again.
+  const gs = mix(s, Math.min(s, H / 660), lane);
+  $(".grip", stage).setAttribute("transform", `translate(${mix(cx, small ? 8 : 62, lane)} ${mix(cy, H / 2 + 100 * gs, lane)}) scale(${gs * mix(1, small ? .7 : 1, lane)}) rotate(${-lane * 67.5})`);
+  const now = [.17, .35, .55, .74].filter((x) => p > x).length;
+  caps.forEach((c, i) => c.classList.toggle("on", i === now));
+  say.textContent = WORDS.slice(0, Math.round(clamp(p / .1) * WORDS.length));
+  const out = ramp(p, .13, .19); ask.style.transform = `scale(${1 - out}) rotate(${out * 25}deg)`; ask.style.visibility = out >= 1 ? "hidden" : "";
+};
+if (Fan.still) {
+  story.style.height = "auto"; $(".pin", story).style.cssText = "position:static;height:auto"; $(".caps").style.gap = "40px";
+  caps.forEach((c) => { c.style.cssText = "grid-area:auto;opacity:1;visibility:visible;transform:none"; }); stage.style.height = "600px"; ask.remove();
+  const once = () => { tell(.64); }; once(); addEventListener("resize", once);
+} else whileSeen(story, () => tell(through(story)));
+
+// ---- the Inbox
+const CARDS = [
+  ["Add the search index", "Allow this command?", "<code>cargo add rusqlite --features bundled</code>", ["Allow once", "Allow for this task", "Deny"]],
+  ["Show test results in reports", "Should closed issues show up in the list too?", "", ["Yes, show them", "Open ones only"]],
+  ["Plan with 4 tasks", "Approve this plan?", "<p>Two tasks touch the same files, so those will take turns.</p>", ["Approve and start", "Request changes"]],
+  ["Fix the macOS build", "CI is still failing after two fixes.", "<code>error: linker `cc` not found</code>", ["Reply to the agent", "Take a look"]],
+];
+const hand = $("#hand"), mark = `<svg viewBox="-190 -225 420 300" aria-hidden="true">${fanMarkup()}</svg>`;
+hand.innerHTML = `<div class="clear">${mark}<h3>Nothing needs you.</h3><button>Deal them again</button></div>` +
+  CARDS.map(([task, title, body, acts]) => `<article><small>${task}</small><h3>${title}</h3>${body}<div class="do">${acts.map((a) => `<button>${a}</button>`).join("")}</div></article>`).join("");
+const cards = $$("article", hand), done = lag(1, 130, 9);
+const deal = () => { const left = cards.filter((c) => !c.classList.contains("gone")); cards.forEach((c) => (c.inert = c !== left[0])); left.forEach((c, i) => { c.style.setProperty("--n", i); c.style.zIndex = 9 - i; }); $(".clear", hand).inert = left.length > 0; if (!left.length) flick(done); return left; };
+deal();
+hand.addEventListener("click", (e) => {
+  if (e.target.tagName !== "BUTTON") return;
+  const c = e.target.closest("article");
+  if (c) c.classList.add("gone"); else cards.forEach((x) => x.classList.remove("gone"));
+  const left = deal(); (left[0] ?? $(".clear", hand)).querySelector("button").focus({ preventScroll: true });
+});
+whileSeen(hand, (dt) => { const o = done.map((b) => b.step(dt)); turnBlades($(".clear svg"), (k) => o[k]); });
+
+// ---- names stretch as they pass; the last fan opens as you arrive
+const names = $$(".roles strong");
+whileSeen($(".roles"), () => names.forEach((n, i) => { if (Fan.still) return; const p = ramp(passing(n), .02, .42); n.style.setProperty("--w", mix(62, 118, p) + "%"); n.style.transform = `translateX(${(1 - p) * (i % 2 ? -18 : 18)}vw)`; }));
+const last = lag(0, 110, 9);
+const near = new IntersectionObserver(([e]) => last.forEach((s, k) => setTimeout(() => (s.to = e.isIntersecting ? 1 : 0), (5 - k) * 60)), { threshold: .25 });
+near.observe($("#last"));
+whileSeen($("#last"), (dt) => { const o = last.map((b) => b.step(dt)); turnBlades($("#last"), (k) => o[k]); });
+// The header steps aside on the way down and returns on the way up.
+let was = 0;
+addEventListener("scroll", () => { const y = scrollY; $("header").classList.toggle("away", y > was && y > 90); $("header").classList.toggle("on", y > innerHeight * .5); was = y; }, { passive: true });
+// The mark in the header opens as you read.
+const nav = lag(0, 150, 14);
+whileSeen($("header"), (dt) => { const p = scrollY / Math.max(1, document.body.scrollHeight - innerHeight); nav.forEach((s) => (s.to = .12 + p * .88)); const o = nav.map((s) => s.step(dt)); turnBlades($("#nav"), (k) => o[k]); });
+}</script>
+</body></html>

@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Saihai: many agents, one point of control</title>
+<meta name="description" content="A macOS app with a resident agent for each Git repository. It plans, runs Claude Code and Codex side by side, and opens the pull requests.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@500;600&display=swap" rel="stylesheet">
+<script src="fan.js"></script>
+<style>
+:root{--blue:#1337d8;--deep:#0c27a6;--line:#ffffff;--soft:#b9c7ff;--hot:#ffe14a;color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{background:var(--blue)}
+body{margin:0;color:#fff;font:18px/1.5 Barlow,"DIN Alternate",system-ui,sans-serif;overflow-x:clip;-webkit-font-smoothing:antialiased;
+ background:repeating-linear-gradient(#fff1 0 1px,transparent 1px 32px),repeating-linear-gradient(90deg,#fff1 0 1px,transparent 1px 32px),var(--blue)}
+h1,h2,h3,p,dl,dd,ol{margin:0;padding:0}ol{list-style:none}
+h1,h2{font-weight:500;line-height:1;letter-spacing:-.025em;text-wrap:balance}
+h1{font-size:clamp(46px,6.6vw,108px)}h2{font-size:clamp(38px,4.8vw,76px)}
+a{color:inherit;text-underline-offset:4px}:focus-visible{outline:2px solid var(--hot);outline-offset:4px}
+.wrap{padding-inline:max(4.5vw,18px)}
+.btn{position:relative;display:inline-flex;align-items:center;justify-content:center;min-height:54px;padding:0 26px;border:1.5px solid #fff;background:#fff;color:var(--deep);font:600 18px Barlow,sans-serif;text-decoration:none;cursor:pointer}
+.btn::before,.btn::after{content:"";position:absolute;width:12px;height:12px;border:1.5px solid #fff;transition:.3s cubic-bezier(.2,1.6,.4,1)}
+.btn::before{left:-5px;top:-5px;border-right:0;border-bottom:0}.btn::after{right:-5px;bottom:-5px;border-left:0;border-top:0}
+.btn:hover::before{left:-12px;top:-12px}.btn:hover::after{right:-12px;bottom:-12px}.btn.line{background:none;color:#fff}
+header{position:absolute;inset:0 0 auto;z-index:3;display:flex;align-items:center;gap:28px;height:76px;font-weight:500}
+header a{text-decoration:none}header a:hover{text-decoration:underline}header .home{margin-right:auto;font-size:26px;font-weight:600;letter-spacing:-.02em}
+svg text{font:500 15px "Barlow Condensed",Barlow,sans-serif;fill:#fff;letter-spacing:.01em}
+
+.hero{position:relative;min-height:max(100svh,680px);display:grid;grid-template-columns:minmax(330px,42%) 1fr;align-items:center;overflow:hidden}
+.hero .words{position:relative;z-index:2;padding-block:100px 60px;display:grid;gap:24px}.hero p{max-width:29em}
+.do{display:flex;flex-wrap:wrap;gap:18px}
+#draft{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair}
+#draft .thin{fill:none;stroke:var(--soft);stroke-width:1}
+#draft .ink{fill:#fff;stroke:#fff;stroke-width:1}
+#draft [pathLength]{stroke-dasharray:1;stroke-dashoffset:calc(1 - var(--p,1))}
+#draft .probe{stroke:var(--hot);fill:none;stroke-width:1.5}#draft .probe-t{fill:var(--hot);font-size:17px}
+
+/* The schedule. */
+.plan{background:#fff;color:#0a1f86;padding-block:clamp(70px,8vw,130px);--line:#0a1f86}
+.plan .top{display:grid;grid-template-columns:1.2fr 1fr;gap:20px 5vw;align-items:end}
+.plan p{max-width:34em}
+.knob{display:flex;flex-wrap:wrap;align-items:center;gap:12px 24px;margin:36px 0 10px;font-weight:600}
+.knob input{flex:1 1 240px;max-width:460px;height:44px;margin:0;accent-color:var(--blue)}
+.knob output{font-size:44px;font-weight:500;line-height:1;min-width:1.3em}.knob span{margin-left:auto;font-weight:500}
+#gantt{display:block;width:100%;height:clamp(400px,54vh,520px);overflow:visible}
+#gantt text{fill:#0a1f86;font-size:17px}#gantt .bar{fill:var(--blue)}#gantt .hold{fill:url(#hatch);stroke:var(--blue)}#gantt .grid{stroke:#0a1f8622}#gantt .w{fill:#fff}
+#gantt .head{stroke:#0a1f86;stroke-width:1.5}
+
+/* The exploded view. */
+.parts{height:520svh}
+.parts .pin{position:sticky;top:0;height:100svh;overflow:hidden;display:grid;grid-template-columns:minmax(300px,40%) 1fr;align-items:center}
+.parts ol{display:grid;gap:0}
+.parts li{border-top:1px solid #ffffff59;padding:14px 0;cursor:default}
+.parts li h2{font-size:clamp(24px,2.3vw,36px);opacity:.62;transition:opacity .3s}
+.parts li p{display:grid;grid-template-rows:0fr;transition:grid-template-rows .55s cubic-bezier(.2,.9,.2,1);max-width:30em}.parts li p span{overflow:hidden}
+.parts li.on h2{opacity:1}.parts li.on p{grid-template-rows:1fr}.parts li.on p span{padding-top:10px}
+#iso{width:100%;height:100%}
+#iso .plate{fill:#1337d8e6;stroke:#fff;stroke-width:1.3;transition:fill .4s}#iso g.on .plate{fill:#fff}#iso .mark{fill:none;stroke:#fff;stroke-width:1.5;stroke-linejoin:round;transition:.4s}#iso g.on .mark{stroke:var(--blue)}#iso .solid{fill:#fff;transition:.4s}#iso g.on .solid{fill:var(--blue)}
+#iso .stem{stroke:#fff;stroke-dasharray:3 5}#iso .run{fill:var(--hot)}
+
+/* The mark and its rule. */
+.rule{background:var(--deep);padding-block:clamp(70px,8vw,130px)}
+.rule .wrap{display:grid;grid-template-columns:1fr 1.1fr;gap:40px 6vw;align-items:center}
+.rule svg{width:100%;overflow:visible}.rule path{fill:none;stroke:#fff;stroke-width:1.4;transition:fill .25s;cursor:pointer}.rule .on{fill:#fff}
+.rule .f{font-size:clamp(22px,2.3vw,34px);font-weight:500;line-height:1.5;margin-top:26px}.rule .f b{color:var(--hot);font-weight:500}.rule sup{font-size:.62em}
+.rule p{max-width:30em;margin-top:18px}
+
+.spec{padding-block:clamp(70px,8vw,130px)}
+.spec dl{margin-top:44px}.spec dl div{position:relative;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:6px 5vw;padding-block:20px}
+.spec dl div::before{content:"";position:absolute;inset:0 0 auto;height:1.5px;background:#fff;transform-origin:0 0;transition:transform 1.1s cubic-bezier(.2,.8,.2,1)}
+.js .spec dl div:not(.in)::before{transform:scaleX(0)}.spec dt{font-size:25px;font-weight:500;line-height:1.2}.spec dd{max-width:44em}
+.js .spec dl div>*{transition:opacity .6s .25s,transform .6s .25s}.js .spec dl div:not(.in)>*{opacity:0;transform:translateX(-24px)}
+
+/* The title block of a drawing. */
+.get{background:#fff;color:#0a1f86;padding-block:clamp(60px,7vw,110px)}
+.block{border:2px solid #0a1f86;display:grid;grid-template-columns:repeat(4,1fr)}
+.block>*{padding:22px 26px;border:1px solid #0a1f86}.block .big{grid-column:1/-1;padding-block:clamp(30px,4vw,60px)}
+.cmd{display:flex;flex-wrap:wrap;gap:18px;align-items:center;margin-top:28px}.cmd code{flex:1 1 380px;padding:15px 18px;background:#e8edff;font:15px/1.6 ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+.get .btn{background:var(--blue);color:#fff;border-color:var(--blue)}.get .btn::before,.get .btn::after{border-color:var(--blue)}
+.big p{margin-top:18px}.block small{display:block;font-size:15px}.block strong{font-weight:600;font-size:21px}
+footer{display:flex;flex-wrap:wrap;gap:8px 28px;padding-block:26px;font-size:16px}footer p{margin-right:auto}
+@media(max-width:820px){
+ header a:not(.home):not(:last-child){display:none}
+ .hero{grid-template-columns:1fr;align-items:start;min-height:830px}.hero .words{padding-block:96px 0;gap:18px}
+ .plan .top,.rule .wrap,.spec dl div{grid-template-columns:1fr}.knob span{margin:0;width:100%}
+ .parts .pin{grid-template-columns:1fr;grid-template-rows:240px 1fr;align-items:stretch;padding-top:26px}.parts ol{display:grid}.parts li{grid-area:1/1;border:0;opacity:0;transition:opacity .3s}.parts li.on{opacity:1}.parts li h2{font-size:32px}
+ .block{grid-template-columns:1fr 1fr}.block>*{padding:18px}
+}
+.still *{animation:none!important;transition:none!important}.still .parts{height:auto}.still .parts .pin{position:static;height:auto;min-height:100svh}.still .parts li{grid-area:auto;opacity:1}.still .parts li p{grid-template-rows:1fr}.still .parts li h2{opacity:1}.still #iso{height:620px}.js.still .spec dl div>*{opacity:1;transform:none}.js.still .spec dl div::before{transform:none}
+</style>
+</head>
+<body>
+<header class="wrap"><a class="home" href="#top">Saihai</a><a href="#plan">Schedule</a><a href="#parts">Parts</a><a href="#install">Install</a><a href="https://github.com/tarabakz25/saihai">GitHub</a></header>
+
+<section class="hero" id="top"><svg id="draft" role="img" aria-label="The Saihai mark, a fan of seven blades, being drawn from its construction lines."></svg>
+ <div class="words wrap"><h1>Many agents, one point of control</h1><p>Saihai is a macOS app that puts a resident agent on each Git repository. Tell it what you want. It plans the work, runs Claude Code and Codex side by side, and opens the pull requests.</p>
+ <div class="do"><a class="btn" href="#install">Install Saihai</a><a class="btn line" href="https://github.com/tarabakz25/saihai">See the source</a></div></div></section>
+
+<section class="plan" id="plan"><div class="wrap"><div class="top"><h2>See how a request is scheduled</h2><p>Every task that changes code gets its own branch and Git worktree, so they can run together. Tasks that touch the same files take turns. A task that needs you waits, and the others go on.</p></div>
+ <div class="knob"><label for="n">Agents at once</label><input id="n" type="range" min="1" max="6" value="3"><output for="n">3</output><span>Six sample tasks. The lengths are made up.</span></div>
+ <svg id="gantt" role="img" aria-label="A schedule of six sample tasks"></svg></div></section>
+
+<section class="parts" id="parts"><div class="pin"><ol class="wrap">
+ <li class="on"><h2>You</h2><p><span>One Inbox holds the permissions, questions, plans and stubborn CI failures that need you. Saihai gives agents no way to approve or merge.</span></p></li>
+ <li><h2>Main agent</h2><p><span>One for each repository, and the one you talk to. It reads the code, makes the tasks and reports back. It can’t change files.</span></p></li>
+ <li><h2>Task agents</h2><p><span>Claude Code or Codex, one for each task. They ask before doing more than editing their own files, such as running a command.</span></p></li>
+ <li><h2>Worktrees</h2><p><span>Each task that changes code has its own copy and a saihai/… branch. It goes away once you merge or discard the work.</span></p></li>
+ <li><h2>Your repository</h2><p><span>Work arrives as pull requests. If CI fails, the same agent gets two tries at a fix. Without GitHub, it merges into your local branch.</span></p></li>
+</ol><svg id="iso" aria-hidden="true"></svg></div></section>
+
+<section class="rule"><div class="wrap"><svg viewBox="-200 -232 440 312" id="mark" aria-hidden="true"></svg><div><h2>Even the mark follows a rule</h2>
+ <div class="f" aria-live="off"></div><p>Seven blades stand 22.5 degrees apart around one point. Each is longer than the last by the same ratio, which would double in a full turn. Point at a blade to work it out.</p></div></div></section>
+
+<section class="spec wrap"><h2>Before you install</h2><dl>
+ <div><dt>Runs on</dt><dd>macOS 12 or later, on Apple silicon or Intel, with git, and Node.js 22 or later with npm.</dd></div>
+ <div><dt>Agents</dt><dd>Claude Code 2.1.327 or later, Codex 0.166.0 or later, or both, already signed in. Usage comes out of your own plans, and faster when several run.</dd></div>
+ <div><dt>GitHub</dt><dd>Optional. With the GitHub CLI signed in, you get issues and pull requests.</dd></div>
+ <div><dt>Safety</dt><dd>A worktree keeps work apart, but it is not a sandbox. Commands you allow run with your permissions, so use repositories you trust.</dd></div>
+ <div><dt>Records</dt><dd>Tasks and conversations sit in a local SQLite file, unencrypted. What you tell an agent goes to its provider.</dd></div>
+</dl></section>
+
+<section class="get" id="install"><div class="wrap"><div class="block"><div class="big"><h2>Build yours</h2><div class="cmd"><code>curl -fsSL https://raw.githubusercontent.com/tarabakz25/saihai/main/scripts/install.sh | sh</code><button class="btn" data-copy>Copy</button></div><p>This checks the download and puts Saihai in Applications. You can <a href="https://github.com/tarabakz25/saihai/blob/main/scripts/install.sh">read the script</a> or <a href="https://github.com/tarabakz25/saihai/releases/latest">download the dmg</a>.</p></div>
+ <div><small>Version</small><strong>0.1.0, early</strong></div><div><small>Made by</small><strong>One developer</strong></div><div><small>License</small><strong>MIT</strong></div><div><small>Apple notarization</small><strong>None</strong></div></div></div></section>
+<footer class="wrap"><p>Unofficial: not affiliated with Anthropic, OpenAI or GitHub.</p><a href="https://github.com/tarabakz25/saihai">GitHub</a><a href="https://github.com/tarabakz25/saihai/releases">Releases</a></footer>
+
+<script>{
+const rad = Math.PI / 180, polar = (a, r) => [Math.cos(a * rad) * r, -Math.sin(a * rad) * r], f1 = (n) => n.toFixed(1);
+const arrow = (p) => "M" + p.map((q) => q.map(f1).join(" ")).join("L");
+reveal(".spec dl div");
+
+// ---- the drawing: lines first, then ink
+const draft = $("#draft"), AX = [...Fan.blades.map((b) => b.a), 22.5], LEN = [...Fan.blades.map((b) => b.len), 240];
+const spiral = Array.from({ length: 57 }, (_, i) => { const k = -.5 + i / 8; return polar(157.5 - 22.5 * k, 240 * 2 ** ((k - 6) / 16)); });
+draft.innerHTML = `<g class="all"><g class="lines">
+ ${AX.map((a) => `<path class="thin" pathLength="1" vector-effect="non-scaling-stroke" d="${arrow([[0, 0], polar(a, 285)])}"/>`).join("")}
+ <path class="thin" pathLength="1" vector-effect="non-scaling-stroke" d="${arrow(spiral)}"/>
+ <circle class="thin" pathLength="1" vector-effect="non-scaling-stroke" r="30"/><circle class="thin" pathLength="1" vector-effect="non-scaling-stroke" cx="34.6" cy="-20" r="80" transform="translate(1.6 0.8)"/>
+ <path class="thin" pathLength="1" vector-effect="non-scaling-stroke" d="${arrow(Array.from({ length: 40 }, (_, i) => polar(168.75 - i * 4.04, 266)))}"/></g>
+ <g class="fill">${fanMarkup()}</g></g><g class="notes"></g><g class="tool"><path class="probe"/><circle class="probe" r="5"/><text class="probe-t"></text></g>`;
+$$(".fill path", draft).forEach((p) => { p.classList.add("ink"); p.setAttribute("vector-effect", "non-scaling-stroke"); p.setAttribute("pathLength", 1); });
+const lines = $$(".lines > *", draft), ink = $$(".fill path", draft), notes = $(".notes", draft), tool = $(".tool", draft);
+let t0 = 0, cursor = null; const swing = new Spring(112, 60, 9), reach = new Spring(200, 60, 9), shut = Array.from({ length: 6 }, (_, k) => new Spring(1, 120 - k * 8, 9));
+draft.addEventListener("pointermove", (e) => (cursor = [e.offsetX, e.offsetY])); draft.addEventListener("pointerleave", () => (cursor = null));
+draft.addEventListener("click", () => shut.forEach((s, k) => { s.to = 0; setTimeout(() => (s.to = 1), 300 + (5 - k) * 50); }));
+whileSeen(draft, (dt, now) => {
+  t0 += dt; const T = Fan.still ? 99 : t0, W = draft.clientWidth, H = draft.clientHeight, small = innerWidth < 820;
+  const s = small ? W / 480 : Math.min(W / 900, H / 420), cx = small ? W * .45 : W * .68, cy = small ? H - 78 * s - 12 : H * .5 + 88 * s;
+  $(".all", draft).setAttribute("transform", `translate(${cx} ${cy}) scale(${s})`);
+  lines.forEach((l, i) => l.style.setProperty("--p", ramp(T, .2 + i * .11, 1 + i * .13)));
+  ink.forEach((p, i) => { p.style.setProperty("--p", ramp(T, 1.7 + i * .09, 2.5 + i * .09)); p.style.fillOpacity = ramp(T, 2.5 + i * .08, 3 + i * .08); p.style.strokeOpacity = T < 1.7 ? 0 : 1; });
+  const o = shut.map((q) => q.step(dt)); turnBlades(draft, (k) => o[k]);
+  notes.setAttribute("opacity", ramp(T, 1.2, 1.9));
+  const say = AX.map((a, k) => { const [x, y] = polar(a, 298); return `<text x="${f1(cx + x * s)}" y="${f1(cy + y * s + 4)}" text-anchor="${a > 100 ? "end" : a < 80 ? "start" : "middle"}">${a}°</text>`; }).join("");
+  if (notes.t !== say) notes.innerHTML = notes.t = say;
+  // The yellow probe follows the pointer, or sweeps by itself.
+  let a = 90 + Math.sin(now * .5) * 70, r = 215;
+  if (cursor) { const dx = (cursor[0] - cx) / s, dy = (cy - cursor[1]) / s; if (Math.hypot(dx, dy) < 330) { a = Math.atan2(dy, dx) / rad; if (a < -90) a += 360; r = clamp(Math.hypot(dx, dy), 20, 300); } }
+  swing.to = Fan.still ? 101 : a; reach.to = r; const A = swing.step(dt), R = reach.step(dt), [x, y] = polar(A, R), ex = cx + x * s, ey = cy + y * s;
+  tool.setAttribute("opacity", ramp(T, 2.6, 3.2));
+  $("path", tool).setAttribute("d", `M${f1(cx)} ${f1(cy)}L${f1(ex)} ${f1(ey)}M${f1(ex - 14)} ${f1(ey)}H${f1(ex + 14)}M${f1(ex)} ${f1(ey - 14)}V${f1(ey + 14)}`);
+  $("circle", tool).setAttribute("cx", ex); $("circle", tool).setAttribute("cy", ey);
+  const lab = $("text", tool), left = ex > W - 120; lab.setAttribute("x", ex + (left ? -20 : 20)); lab.setAttribute("text-anchor", left ? "end" : "start"); lab.setAttribute("y", ey - 12); lab.textContent = `${f1(A)}°, ${f1(R / 10)} U`;
+});
+
+// ---- the schedule: greedy, with one pair that shares a file and one that waits for a person
+const TASKS = [["Sync changes from GitHub", 5], ["Add the search index", 4, 3], ["Show test results", 6], ["Speed up the list", 5], ["Fix the table overflow", 3], ["Update the changelog", 2]], PAIR = [3, 4];
+const plan = (n) => {
+  const out = []; let t = 1, live = [];
+  const todo = TASKS.map((_, i) => i);
+  for (; todo.length || live.length;) {
+    live = live.filter((j) => j.end > t);
+    for (const i of [...todo]) { if (live.length >= n) break; if (i === PAIR[1] && !(out[PAIR[0]] && out[PAIR[0]].end <= t)) continue; const [, len, hold = 0] = TASKS[i], j = { i, start: t, end: t + len + hold }; out[i] = j; live.push(j); todo.splice(todo.indexOf(i), 1); }
+    if (live.length) t = Math.min(...live.map((j) => j.end));
+  }
+  return out;
+};
+const gantt = $("#gantt"), LONG = Math.max(...plan(1).map((j) => j.end)) + 1;
+gantt.innerHTML = `<defs><pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="7" height="7" fill="#fff"/><path d="M0 0V7" stroke="#1337d8" stroke-width="2"/></pattern></defs><g class="g"></g><g class="b"></g><line class="head"/><text class="now"></text>`;
+const bars = TASKS.map(([name, , hold]) => { const g = document.createElementNS("http://www.w3.org/2000/svg", "g"); g.innerHTML = `<rect class="bar"/><rect class="bar"/>${hold ? '<rect class="hold"/>' : ""}<text class="name">${name}</text><text class="end"></text>`; $(".b", gantt).append(g); return { g, a: new Spring(1, 90, 12), b: new Spring(2, 90, 12) }; });
+const range = $("#n"), out = $("output"); let sched; const scale = new Spring(14, 60, 14);
+const set = () => { out.textContent = range.value; sched = plan(+range.value); bars.forEach((b, i) => { b.a.to = sched[i].start; b.b.to = sched[i].end; }); scale.to = Math.max(...sched.map((j) => j.end)) + 1.5; };
+range.addEventListener("input", set); set(); let clock = 0;
+whileSeen(gantt, (dt) => {
+  const W = gantt.clientWidth, H = gantt.clientHeight, small = W < 700, L = small ? 0 : 230, top = 34, row = (H - top) / 6, h = small ? row * .36 : row * .5, end = scale.step(dt), X = (t) => L + (W - L - 4) * t / end;
+  clock = Fan.still ? end : (clock + dt * 2.4) % (end + 3); const at = Math.min(clock, end);
+  $(".g", gantt).innerHTML = Array.from({ length: Math.ceil(end) }, (_, i) => `<line class="grid" x1="${X(i)}" x2="${X(i)}" y1="${top - 8}" y2="${H}"/>`).join("");
+  bars.forEach(({ g, a, b }, i) => {
+    const s = a.step(dt), e = b.step(dt), y = top + row * i + (small ? row * .46 : row * .22), [r1, r2] = g.querySelectorAll(".bar"), hold = $(".hold", g), hd = TASKS[i][2] ?? 0, mid = hd ? s + 2 : e;
+    const put = (r, u, v) => { const w = Math.max(0, X(Math.min(v, Math.max(u, at))) - X(u)); r.setAttribute("x", X(u)); r.setAttribute("width", w); r.setAttribute("y", y); r.setAttribute("height", h); };
+    put(r1, s, mid); put(r2, hd ? mid + hd : e, e); if (hold) put(hold, mid, mid + hd);
+    const n = $(".name", g); n.setAttribute("x", 0); n.setAttribute("y", small ? y - 6 : y + h / 2 + 5);
+    const q = $(".end", g), waiting = hd && at > mid && at < mid + hd, done = at >= e, last = X(e) + 90 > W;
+    q.textContent = done ? `PR #${131 + i}` : waiting ? "Waits for you" : at < s && i === PAIR[1] ? "Same file as the list, so it waits its turn" : at >= s ? "Running" : "";
+    q.setAttribute("y", small ? y - 6 : y + h / 2 + 5); q.classList.toggle("w", false);
+    if (small) { q.setAttribute("x", W); q.setAttribute("text-anchor", "end"); if (at < s) q.textContent = i === PAIR[1] ? "Waits its turn" : ""; } else { const x = at < s ? X(Math.max(at, 0)) : Math.min(X(Math.min(at, e)), W); const tight = x + 100 > W; q.setAttribute("x", x + (tight ? -10 : 10)); q.setAttribute("text-anchor", tight ? "end" : "start"); q.classList.toggle("w", tight && at >= s); }
+  });
+  const hx = X(at), hl = $(".head", gantt); for (const [k, v] of Object.entries({ x1: hx, x2: hx, y1: top - 14, y2: H })) hl.setAttribute(k, v);
+  const nw = $(".now", gantt); nw.textContent = at < 1 ? "Main agent plans" : at >= end - 1.5 ? "Ready for your review" : "Now"; nw.setAttribute("x", hx + (hx > W - 160 ? -8 : 8)); nw.setAttribute("text-anchor", hx > W - 160 ? "end" : "start"); nw.setAttribute("y", top - 12);
+});
+
+// ---- the exploded view
+const iso = $("#iso"), items = $$(".parts li"), S = 150, pr = (x, y, z = 0) => [(x - y) * .866, (x + y) * .5 - z], shape = (p) => arrow(p.map(([x, y]) => pr(x, y))) + "Z";
+const box = (x, y, w, h) => shape([[x, y], [x + w, y], [x + w, y + h], [x, y + h]]), plate = `<path class="plate" d="${box(-S, -S, 2 * S, 2 * S)}"/>`;
+const lie = "matrix(.866 .5 -.866 .5 0 0)", fanFlat = (cls, sc) => `<g transform="${lie} scale(${sc}) translate(-20 70) rotate(0)"><g class="${cls}">${fanMarkup()}</g></g>`;
+const LAYERS = [
+  `<path class="mark" d="${box(-105, -80, 210, 48)}${box(-105, -14, 210, 48)}${box(-105, 52, 210, 48)}"/><path class="solid" d="${box(-92, -68, 24, 24)}${box(-92, -2, 24, 24)}${box(-92, 64, 24, 24)}"/><path class="mark" d="${arrow([pr(-50, -56), pr(80, -56)])}${arrow([pr(-50, 10), pr(50, 10)])}${arrow([pr(-50, 76), pr(70, 76)])}"/>`,
+  fanFlat("solid", .55),
+  [-90, 0, 90].map((x, i) => `<g transform="${lie} translate(${x} 88) rotate(${Fan.blades[i + 1].a - 90}) scale(.88)"><path class="solid" d="${Fan.blades[i + 1].d}"/></g>`).join(""),
+  [-122, -36, 50].map((x) => `<path class="mark" d="${box(x, -112, 72, 224)}"/><path class="mark" d="${[-84, -56, -28, 0, 28].map((y, i) => arrow([pr(x + 14, y), pr(x + 34 + (i * 17) % 28, y)])).join("")}"/>`).join(""),
+  `<path class="mark" d="${arrow([pr(-120, 60), pr(120, 60)])}${arrow([pr(-80, 60), pr(-50, 0), pr(30, 0), pr(62, 60)])}${arrow([pr(-40, 60), pr(-10, -60), pr(60, -60), pr(98, 60)])}"/>` + [[-80, 60], [62, 60], [98, 60], [-10, 0], [25, -60], [-120, 60]].map(([x, y]) => `<g transform="${lie} translate(${x} ${y})"><circle class="solid" r="10"/></g>`).join(""),
+];
+iso.innerHTML = `<g class="cam">${LAYERS.map((l, i) => `<g data-i="${i}">${plate}${l}</g>`).reverse().join(`<path class="stem"/>`)}<g class="runs">${"<circle class='run' r='5'/>".repeat(6)}</g></g>`;
+const plates = $$("[data-i]", iso).reverse(), stems = $$(".stem", iso), runs = $$(".run", iso), rise = plates.map(() => new Spring(0, 80, 11)), pick = plates.map(() => new Spring(0, 130, 10)), parts = $(".parts");
+whileSeen(iso, (dt, now) => {
+  const p = Fan.still ? .5 : through(parts), W = iso.clientWidth, H = iso.clientHeight, on = Math.min(4, Math.floor(clamp((p - .1) / .86) * 5)), sp = Fan.still ? 1 : ramp(p, 0, .13) * (1 - ramp(p, .95, 1) * .75);
+  const s = Math.min(W / 330, H / 850, 1.35), gap = 100 * sp + 9;
+  $(".cam", iso).setAttribute("transform", `translate(${W / 2} ${H / 2}) scale(${s})`);
+  items.forEach((l, i) => l.classList.toggle("on", Fan.still || i === on));
+  const y = plates.map((g, i) => { rise[i].to = (i - 2) * gap + (i < on ? -46 : i > on ? 46 : 0) * sp * (Fan.still ? 0 : 1); pick[i].to = i === on && sp > .5 && !Fan.still ? 1 : 0; const v = rise[i].step(dt), q = pick[i].step(dt); g.setAttribute("transform", `translate(${q * 34} ${v - q * 6 + (Fan.still ? 0 : Math.sin(now * 1.1 + i * .8) * 3 * sp)})`); g.classList.toggle("on", i === on && !Fan.still); return v; });
+  stems.forEach((l, i) => { const a = 4 - i, d = [-S, S].map((x) => { const [u, v] = pr(x, -x); return `M${f1(u)} ${f1(v + y[a])}V${f1(v + y[a - 1])}`; }).join(""); l.setAttribute("d", d); });
+  // Orders go down the left edge, results come up the right one.
+  runs.forEach((c, i) => { const t = ((now * .22 + i / 3) % 1), down = i < 3, [u, v] = pr(down ? -S : S, down ? S : -S); c.setAttribute("cx", u); c.setAttribute("cy", v + mix(y[0], y[4], down ? t : 1 - t)); c.setAttribute("opacity", sp); });
+});
+
+// ---- the rule, worked out for one blade at a time
+const mark = $("#mark"), eq = $(".f"); mark.innerHTML = fanMarkup(); const paths = $$("path", mark); let k = 0, hands = 0;
+const show = (i) => { k = i; paths.forEach((p, j) => p.classList.toggle("on", j === i)); eq.innerHTML = `angle = 157.5° − 22.5° × <b>${i}</b> = <b>${157.5 - 22.5 * i}°</b><br>length = 24 × 2<sup>(<b>${i}</b> − 6) / 16</sup> = <b>${(24 * 2 ** ((i - 6) / 16)).toFixed(2)}</b>`; };
+paths.forEach((p, i) => { p.setAttribute("pointer-events", "all"); p.addEventListener("pointerenter", () => { hands = 3; show(i); }); }); show(0);
+let wait = 0; whileSeen(mark, (dt) => { if (Fan.still) return; hands -= dt; wait += dt; if (hands < 0 && wait > 1.1) { wait = 0; show((k + 1) % 7); } });
+copyButtons();
+}</script>
+</body></html>
