@@ -19,6 +19,16 @@ const LOG_LINES: usize = 60;
 /// How far back notifications are read, and how many pages of 50 at most.
 const NOTIFICATION_DAYS: i64 = 14;
 const NOTIFICATION_PAGES: usize = 4;
+/// Pull requests that an issue names under "Development", closed ones too.
+const LINKED_PULLS: &str = "query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      closedByPullRequestsReferences(first: 20, includeClosedPrs: true) {
+        nodes { number title state isDraft repository { nameWithOwner } }
+      }
+    }
+  }
+}";
 /// A picture larger than this is no avatar.
 const FACE_LIMIT: usize = 2 * 1024 * 1024;
 
@@ -50,6 +60,12 @@ fn time(value: &Value) -> Millis {
 
 fn list(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
+}
+
+/// Where the pull requests linked to an issue are saved. It only looks like an
+/// address, to go with the rest of the repository.
+pub(crate) fn linked_pulls_key(repo: &str, number: u64) -> String {
+    format!("linked:/repos/{repo}/issues/{number}")
 }
 
 pub async fn token() -> Option<String> {
@@ -324,6 +340,41 @@ impl Github {
         Ok(raw.iter().map(|c| parse_comment(c, "issue")).collect())
     }
 
+    /// Reads the pull requests linked to an issue, and saves them.
+    pub async fn linked_pulls(&self, repo: &str, number: u64) -> Result<Vec<PullLink>> {
+        let (owner, name) = repo.split_once('/').context("that is no repository")?;
+        let asked = json!({
+            "query": LINKED_PULLS,
+            "variables": { "owner": owner, "name": name, "number": number },
+        });
+        let answer = self.send(Method::POST, "/graphql", asked).await?;
+        // GraphQL reports errors in an answer that is otherwise fine.
+        if let Some(error) = list(&answer["errors"]).first() {
+            bail!("GitHub said: {}", text(&error["message"]));
+        }
+        let found = &answer["data"]["repository"]["issue"]["closedByPullRequestsReferences"];
+        let links: Vec<PullLink> = list(&found["nodes"])
+            .iter()
+            .filter_map(|raw| {
+                Some(PullLink {
+                    repo: text(&raw["repository"]["nameWithOwner"]),
+                    number: raw["number"].as_u64()?,
+                    title: text(&raw["title"]),
+                    state: match raw["state"].as_str()? {
+                        "MERGED" => ItemState::Merged,
+                        "CLOSED" => ItemState::Closed,
+                        _ => ItemState::Open,
+                    },
+                    draft: raw["isDraft"].as_bool().unwrap_or(false),
+                })
+            })
+            .collect();
+        let saved = serde_json::to_string(&links)?;
+        self.store
+            .cache(&linked_pulls_key(repo, number), "", &saved)?;
+        Ok(links)
+    }
+
     /// Everything the pull request page needs, saved for the next time.
     pub async fn pull(&self, repo: &str, number: u64) -> Result<PullDetail> {
         let base = format!("/repos/{repo}/pulls/{number}");
@@ -541,6 +592,34 @@ impl Github {
         // The agent hears about this directly; do not deliver it twice.
         let comment = parse_comment(&raw, kind);
         self.store.first_time(&seen_key(repo, number, &comment))?;
+        Ok(())
+    }
+
+    /// The method that changes a text, and the path it is at.
+    fn passage(at: &Passage) -> Result<(Method, String)> {
+        let Passage { repo, number, .. } = at;
+        let Some(comment) = &at.comment else {
+            return Ok((Method::PATCH, format!("/repos/{repo}/issues/{number}")));
+        };
+        Ok(match comment.split_once('-') {
+            Some(("issue", id)) => (Method::PATCH, format!("/repos/{repo}/issues/comments/{id}")),
+            Some(("inline", id)) => (Method::PATCH, format!("/repos/{repo}/pulls/comments/{id}")),
+            Some(("review", id)) => (
+                Method::PUT,
+                format!("/repos/{repo}/pulls/{number}/reviews/{id}"),
+            ),
+            _ => bail!("there is no such comment"),
+        })
+    }
+
+    pub async fn text(&self, at: &Passage) -> Result<String> {
+        let (_, path) = Self::passage(at)?;
+        Ok(text(&self.get(&path).await?["body"]))
+    }
+
+    pub async fn set_text(&self, at: &Passage, body: &str) -> Result<()> {
+        let (method, path) = Self::passage(at)?;
+        self.send(method, &path, json!({ "body": body })).await?;
         Ok(())
     }
 

@@ -1,8 +1,8 @@
 //! The design's line icons, served to GPUI as if they were files.
 
-use super::theme::Color;
+use super::theme::{ACCENT, Color, GREEN, TEXT_SUB};
 use gpui_kit::*;
-use saihai_core::model::AgentKind;
+use saihai_core::model::{AgentKind, Millis, now};
 use std::borrow::Cow;
 
 macro_rules! glyphs {
@@ -50,6 +50,8 @@ glyphs! {
     Comment 16 1.4 "M2.5 4.5a1.5 1.5 0 0 1 1.5-1.5h8a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5H7l-3 2.5V11a1.5 1.5 0 0 1-1.5-1.5z";
     SidebarRight 16 1.4 "M3.2 3h9.6A1.2 1.2 0 0 1 14 4.2v7.6a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8V4.2A1.2 1.2 0 0 1 3.2 3M9.7 3v10";
     Clip 16 1.4 "M13.2 7.3L7.9 12.6a3.2 3.2 0 0 1-4.5-4.5l5.5-5.5a2.1 2.1 0 0 1 3 3L6.5 11a1 1 0 0 1-1.5-1.4l4.7-4.8";
+    Picture 16 1.4 "M3.7 2.5h8.6a1.2 1.2 0 0 1 1.2 1.2v8.6a1.2 1.2 0 0 1-1.2 1.2H3.7a1.2 1.2 0 0 1-1.2-1.2V3.7a1.2 1.2 0 0 1 1.2-1.2M6 4.9a1.1 1.1 0 1 0 0 2.2a1.1 1.1 0 0 0 0-2.2M4 13.4l6-5.6 3.5 3.3";
+    Link 16 1.4 "M6.7 8.7a2.8 2.8 0 0 0 4.2.3l1.7-1.7a2.8 2.8 0 0 0-4-4l-.9.9M9.3 7.3a2.8 2.8 0 0 0-4.2-.3L3.4 8.7a2.8 2.8 0 0 0 4 4l.9-.9";
     Mic 16 1.4 "M8 2a2 2 0 0 0-2 2v3.6a2 2 0 0 0 4 0V4a2 2 0 0 0-2-2M3.7 7.4a4.3 4.3 0 0 0 8.6 0M8 11.7V14M6 14h4";
     Label 16 1.4 "M2.5 3.5a1 1 0 0 1 1-1h4.3a1 1 0 0 1 .7.3l5 5a1 1 0 0 1 0 1.4l-4.3 4.3a1 1 0 0 1-1.4 0l-5-5a1 1 0 0 1-.3-.7zM5.4 5.4v.01";
     Person 16 1.4 "M8 2.6a2.6 2.6 0 1 0 0 5.2a2.6 2.6 0 0 0 0-5.2M3 13.5a5 5 0 0 1 10 0";
@@ -95,8 +97,9 @@ impl Glyph {
     }
 }
 
-/// The makers' own logos, unchanged, as their editor extensions ship them.
-const LOGOS: [(&str, &[u8]); 2] = [
+/// Drawings that are files: the makers' own logos, unchanged, as their editor
+/// extensions ship them, and what of Google's Material Symbols is used.
+const FILES: [(&str, &[u8]); 6] = [
     (
         "saihai/agents/claude.svg",
         include_bytes!("../../assets/agents/claude.svg"),
@@ -105,13 +108,74 @@ const LOGOS: [(&str, &[u8]); 2] = [
         "saihai/agents/codex.svg",
         include_bytes!("../../assets/agents/codex.svg"),
     ),
+    (
+        "saihai/material/progress_activity.svg",
+        include_bytes!("../../assets/material/progress_activity.svg"),
+    ),
+    (
+        "saihai/material/sync.svg",
+        include_bytes!("../../assets/material/sync.svg"),
+    ),
+    // "published_with_changes", in two parts to give the check its own color.
+    (
+        "saihai/material/changes.svg",
+        include_bytes!("../../assets/material/changes.svg"),
+    ),
+    (
+        "saihai/material/changes_check.svg",
+        include_bytes!("../../assets/material/changes_check.svg"),
+    ),
 ];
+
+/// Turns while it is shown, also where the Mac is set to reduce motion. GPUI's
+/// animations stand still there, but the system's own progress marks do not:
+/// one that stands still looks stuck.
+#[derive(IntoElement)]
+struct Turning(Svg);
+
+impl RenderOnce for Turning {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        const ROUND: Millis = 900;
+        window.request_animation_frame();
+        let turn = (now() % ROUND) as f32 / ROUND as f32;
+        self.0
+            .with_transformation(Transformation::rotate(percentage(turn)))
+    }
+}
+
+/// How a sync with GitHub stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncLook {
+    /// Not done yet, or it failed.
+    Behind,
+    Working,
+    Done,
+}
+
+pub fn sync_icon(look: SyncLook) -> AnyElement {
+    const SIZE: f32 = 18.;
+    let part = |file: usize, color: Color| {
+        let part = svg().path(FILES[file].0).size(px(SIZE)).flex_none();
+        part.text_color(color)
+    };
+    match look {
+        SyncLook::Behind => part(3, TEXT_SUB).into_any_element(),
+        SyncLook::Working => Turning(part(2, ACCENT)).into_any_element(),
+        SyncLook::Done => div()
+            .relative()
+            .flex_none()
+            .size(px(SIZE))
+            .child(part(4, TEXT_SUB))
+            .child(part(5, GREEN).absolute().inset_0())
+            .into_any_element(),
+    }
+}
 
 /// An agent's logo, in the color its maker gives it on a dark ground.
 pub fn agent_logo(agent: AgentKind, size: f32) -> Svg {
     let (logo, color) = match agent {
-        AgentKind::Claude => (LOGOS[0].0, Color(0xd97757)),
-        AgentKind::Codex => (LOGOS[1].0, Color(0xffffff)),
+        AgentKind::Claude => (FILES[0].0, Color(0xd97757)),
+        AgentKind::Codex => (FILES[1].0, Color(0xffffff)),
     };
     svg()
         .path(logo)
@@ -125,8 +189,8 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, logo)) = LOGOS.iter().find(|(name, _)| *name == path) {
-            return Ok(Some(Cow::Borrowed(*logo)));
+        if let Some((_, file)) = FILES.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(*file)));
         }
         let Some(glyph) = Glyph::ALL.iter().find(|glyph| glyph.asset() == path) else {
             return gpui_kit::assets::Assets.load(path);

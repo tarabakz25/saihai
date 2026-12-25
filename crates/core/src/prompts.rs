@@ -3,6 +3,7 @@
 use crate::agent::clip;
 use crate::model::*;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 
 pub fn main_instructions(channel: &Channel) -> String {
     let approval = match channel.plan_approval {
@@ -209,6 +210,23 @@ pub fn message_to_main(text: &str, references: &[String], situation: Situation) 
     }
     out.push_str(text);
     out
+}
+
+/// Images the person attached, as files the agent can open.
+pub fn images(paths: &[PathBuf]) -> String {
+    let mut out = String::from(
+        "[Images from the person. The text names them like [image.png]. Open each file to see it.]",
+    );
+    for path in paths {
+        let _ = write!(out, "\n- `{}`", path.display());
+    }
+    out
+}
+
+/// The coding agents do not see what the person attached.
+pub fn images_for_main(paths: &[PathBuf]) -> String {
+    let images = images(paths);
+    format!("{images}\n[A task that needs an image has to be given its path in the prompt.]")
 }
 
 /// A command stands alone: before it, or in place of its input, the agent

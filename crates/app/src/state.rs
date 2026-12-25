@@ -1,6 +1,8 @@
 //! What every screen shares: the engine, its latest snapshot, and where the
 //! person is.
 
+use crate::ui::picture::Picture;
+use crate::ui::prose::Ticked;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
@@ -60,6 +62,8 @@ pub enum Overlay {
     ChannelSettings {
         channel: String,
     },
+    /// An image from a message.
+    Picture(Picture),
 }
 
 pub struct State {
@@ -73,9 +77,25 @@ pub struct State {
     pub sidebar_open: bool,
     /// What is shown to the right of a conversation or a thread.
     pub details_open: bool,
+    /// The panes somebody made wider or narrower, by name.
+    pub widths: HashMap<String, f32>,
+    /// Saves the widths once they have settled.
+    saving_widths: Option<gpui_kit::Task<()>>,
+    /// The sync button was just pressed. GitHub can be faster than the eye.
+    sync_pressed: Option<gpui_kit::Task<()>>,
     /// Items chosen elsewhere for a channel's next message.
     pub handed_over: HashMap<String, Vec<RefSnapshot>>,
     before: Vec<Route>,
+    /// Texts with boxes the person ticked, until GitHub's answer is here.
+    ticked: HashMap<Passage, Ticking>,
+}
+
+/// A text as it will be.
+struct Ticking {
+    text: SharedString,
+    /// What it was before each change.
+    was: Vec<SharedString>,
+    under_way: usize,
 }
 
 struct Shared(Entity<State>);
@@ -88,6 +108,12 @@ impl State {
         let state = cx.new(|_| State {
             sidebar_open: engine.setting("sidebar").as_deref() != Some("closed"),
             details_open: engine.setting("details").as_deref() != Some("closed"),
+            widths: engine
+                .setting("widths")
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
+            saving_widths: None,
+            sync_pressed: None,
             engine,
             runtime,
             now,
@@ -96,6 +122,7 @@ impl State {
             overlay: None,
             handed_over: HashMap::new(),
             before: Vec::new(),
+            ticked: HashMap::new(),
         });
         cx.set_global(Shared(state.clone()));
         cx.spawn(async move |cx| {
@@ -106,6 +133,11 @@ impl State {
                         let before = std::mem::replace(&mut state.now, now);
                         state.announce(&before, cx);
                         state.leave_what_is_gone();
+                        let now = state.now.clone();
+                        state.settle_ticks(|at| match at.comment {
+                            None => now.item(&at.repo, at.number).map(|item| &*item.body),
+                            Some(_) => None,
+                        });
                         cx.notify();
                     })
                 });
@@ -149,6 +181,12 @@ impl State {
         });
     }
 
+    /// Whether the pull request on screen was opened from an issue.
+    pub fn came_from_issues(&self) -> bool {
+        let mut before = self.before.iter().rev();
+        before.find(|route| !matches!(route, Route::Pull { .. })) == Some(&Route::Issues)
+    }
+
     /// Opens the inbox at one item.
     pub fn go_to_item(attention_id: String, cx: &mut App) {
         Self::entity(cx).update(cx, |state, _| state.inbox_item = Some(attention_id));
@@ -178,6 +216,49 @@ impl State {
             state.engine.set_setting("details", saved);
             cx.notify();
         });
+    }
+
+    /// Keeps the width of a pane, or gives it back its usual one.
+    pub fn set_width(name: &str, width: Option<f32>, cx: &mut App) {
+        Self::entity(cx).update(cx, |state, cx| {
+            let before = match width {
+                Some(width) => state.widths.insert(name.to_string(), width),
+                None => state.widths.remove(name),
+            };
+            if before == width {
+                return;
+            }
+            state.saving_widths = Some(cx.spawn(async move |state, cx| {
+                let pause = std::time::Duration::from_millis(300);
+                cx.background_executor().timer(pause).await;
+                let _ = state.update(cx, |state, _| {
+                    if let Ok(json) = serde_json::to_string(&state.widths) {
+                        state.engine.set_setting("widths", &json);
+                    }
+                });
+            }));
+            cx.notify();
+        });
+    }
+
+    /// Reads everything from GitHub again.
+    pub fn sync(cx: &mut App) {
+        Self::entity(cx).update(cx, |state, cx| {
+            state.engine.sync_now();
+            state.sync_pressed = Some(cx.spawn(async move |state, cx| {
+                let shown = std::time::Duration::from_millis(700);
+                cx.background_executor().timer(shown).await;
+                let _ = state.update(cx, |state, cx| {
+                    state.sync_pressed = None;
+                    cx.notify();
+                });
+            }));
+            cx.notify();
+        });
+    }
+
+    pub fn syncing(&self) -> bool {
+        self.now.syncing || self.sync_pressed.is_some()
     }
 
     /// Attaches items to a channel's next message and goes there.
@@ -264,6 +345,67 @@ impl State {
             "something the person asked for failed"
         );
         window.push_notification(Notification::error(explain(error)), cx);
+    }
+
+    /// A text from GitHub, with the boxes the person has just ticked.
+    pub fn shown(&self, at: &Passage, body: &str) -> SharedString {
+        let ticking = self.ticked.get(at);
+        let ticking = ticking.filter(|t| t.under_way > 0 || t.was.iter().any(|was| was == body));
+        ticking.map_or_else(|| body.to_string().into(), |t| t.text.clone())
+    }
+
+    /// Forgets ticks once the new text itself has arrived.
+    pub fn settle_ticks<'a>(&mut self, body: impl Fn(&Passage) -> Option<&'a str>) {
+        self.ticked.retain(|at, ticking| {
+            let known = |body: &str| ticking.was.iter().any(|was| was == body);
+            ticking.under_way > 0 || body(at).is_none_or(known)
+        });
+    }
+
+    /// Ticks or clears a box on GitHub. `seen` is the text it was pressed in.
+    pub fn tick(
+        at: Passage,
+        seen: SharedString,
+        ticked: &Ticked,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (marker, checked) = (ticked.marker.clone(), ticked.checked);
+        let Some(text) = with_box(&seen, marker.clone(), checked) else {
+            return;
+        };
+        if text == *seen {
+            return;
+        }
+        let state = Self::entity(cx);
+        let engine = state.update(cx, |state, cx| {
+            let ticking = state.ticked.entry(at.clone()).or_insert_with(|| Ticking {
+                text: SharedString::default(),
+                was: vec![],
+                under_way: 0,
+            });
+            ticking.text = text.into();
+            ticking.was.push(seen.clone());
+            ticking.under_way += 1;
+            cx.notify();
+            state.engine.clone()
+        });
+        let place = at.clone();
+        let work = async move { engine.tick(&place, &seen, marker, checked).await };
+        Self::attempt(window, cx, work, move |result, window, cx| {
+            state.update(cx, |state, cx| {
+                if let Some(ticking) = state.ticked.get_mut(&at) {
+                    ticking.under_way -= 1;
+                    if result.is_err() && ticking.under_way == 0 {
+                        state.ticked.remove(&at);
+                    }
+                }
+                cx.notify();
+            });
+            if let Err(error) = result {
+                Self::complain(&error, window, cx);
+            }
+        });
     }
 
     /// Settles something in the inbox.

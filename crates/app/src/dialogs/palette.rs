@@ -595,7 +595,7 @@ impl Palette {
                 State::show(None, cx);
                 match does {
                     Does::ToggleSidebar => State::toggle_sidebar(cx),
-                    Does::Sync => State::get(cx).engine.sync_now(),
+                    Does::Sync => State::sync(cx),
                     Does::Back => State::back(cx),
                     Does::Browse(url) => cx.open_url(&url),
                     Does::CloseWindow => window.remove_window(),
