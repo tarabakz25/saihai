@@ -154,8 +154,12 @@ def main():
     ask.add_argument("--color", default="#1c1b1d")
     ask.add_argument("--guides", action="store_true", help="show the construction")
     ask.add_argument("--size", type=float, default=1024)
-    ask.add_argument("--margin", type=float, default=128)
+    ask.add_argument("--margin", type=float, help="an eighth of the size unless given")
     args = ask.parse_args()
+    if args.margin is None:
+        args.margin = args.size / 8
+    if not 0 <= args.margin < args.size / 2:
+        ask.error("the margin must be at least 0 and less than half the size")
     x0, y0, x1, y1 = bounds(shapes()[0])
     scale = (args.size - 2 * args.margin) / (x1 - x0)
     mx, my, half = (x0 + x1) / 2, (y0 + y1) / 2, args.size / 2

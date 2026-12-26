@@ -1,7 +1,9 @@
 // The Saihai mark, taken from assets/logo/logo.py, and the motion helpers of the landing page.
 // The pivot is 0,0 and y points down. `a` is a blade's angle in degrees, `p` its four
 // corners: root, end, end, root.
-const wish = (() => { try { return localStorage.getItem("saihai-motion"); } catch { return null; } })();
+// The choice is in the address when the browser keeps no storage for the page.
+const wish = new URLSearchParams(location.search).get("motion") ??
+  (() => { try { return localStorage.getItem("saihai-motion"); } catch { return null; } })();
 const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 const Fan = {
@@ -116,9 +118,13 @@ if (calm) addEventListener("DOMContentLoaded", () => {
   b.textContent = Fan.still ? "Play the animations" : "Stop the animations";
   b.style.cssText = "position:fixed;right:18px;bottom:18px;z-index:99;min-height:46px;padding:0 20px;border:0;border-radius:99px;background:#111;color:#fff;font:600 15px system-ui;box-shadow:0 0 0 2px #fff;cursor:pointer";
   b.onclick = () => {
-    try { Fan.still ? localStorage.setItem("saihai-motion", "play") : localStorage.removeItem("saihai-motion"); } catch {}
+    const to = new URL(location.href);
+    to.hash = "";
+    to.searchParams.delete("motion");
+    try { Fan.still ? localStorage.setItem("saihai-motion", "play") : localStorage.removeItem("saihai-motion"); }
+    catch { if (Fan.still) to.searchParams.set("motion", "play"); }
     scrollTo(0, 0);
-    location.reload();
+    if (to.href === location.href) location.reload(); else location.replace(to);
   };
   document.body.append(b);
 });

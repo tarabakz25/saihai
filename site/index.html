@@ -21,7 +21,7 @@ a{color:inherit}
 :focus-visible{outline:3px solid currentColor;outline-offset:3px}
 .wrap{padding-inline:max(4vw,18px)}
 .btn{display:inline-flex;align-items:center;min-height:52px;padding:0 24px;border:0;background:var(--ink);color:#fff;font:inherit;font-weight:700;text-decoration:none;cursor:pointer;clip-path:polygon(0 0,100% 0,calc(100% - 14px) 100%,0 100%);transition:padding .35s cubic-bezier(.2,1.6,.4,1)}
-.btn:hover{padding-right:44px}.btn.white{background:#fff;color:var(--ink)}
+.btn:hover{padding-right:44px}.btn:focus-visible,.hero .fan:focus-visible{outline-offset:-7px}.btn.white{background:#fff;color:var(--ink)}
 header{position:fixed;inset:0 0 auto;z-index:9;display:flex;align-items:center;gap:26px;height:66px;color:#fff;transition:transform .5s cubic-bezier(.2,1,.3,1),background .3s}header.on{background:var(--ink)}header.away{transform:translateY(-110%)}
 header a{text-decoration:none;font-weight:650;font-size:15px}header a:hover{text-decoration:underline;text-underline-offset:4px}
 header .home{display:flex;align-items:center;gap:10px;margin-right:auto;font-size:20px;font-weight:850;font-stretch:115%}
@@ -111,7 +111,7 @@ header nav{display:flex;gap:26px}
 <nav><a href="#how">How it works</a><a href="#inbox">Inbox</a><a href="#install">Install</a><a href="https://github.com/tarabakz25/saihai">GitHub</a></nav></header>
 
 <section class="hero" id="top"><div class="pin">
- <svg class="fan" aria-label="A folding fan. Press it to flick it shut and open." role="img"><g></g></svg>
+ <svg class="fan" aria-label="Flick the fan shut and open" role="button" tabindex="0"><g></g></svg>
  <div class="copy wrap">
   <h1><span><b>Give the</b></span><span><b>order once.</b></span></h1>
   <p class="lede">Saihai is a macOS app that puts a resident agent on each Git repository. Tell it what you want. It plans the work, runs Claude Code and Codex side by side, and opens the pull requests.</p>
@@ -172,8 +172,10 @@ const blades = lag(0, 130, 9), tilt = new Spring(-60, 60, 9);
 let aim = 1, held = false;
 const flick = (set) => { set.forEach((s, k) => { s.to = 0; setTimeout(() => (s.to = 1), 260 + (5 - k) * 45); }); };
 setTimeout(() => { tilt.to = 0; blades.forEach((s, k) => setTimeout(() => (s.to = 1), (5 - k) * 70)); }, 250);
-hero.addEventListener("pointermove", (e) => { if (e.pointerType === "mouse") aim = mix(.86, 1.1, e.clientX / innerWidth); });
-fan.addEventListener("click", () => { flick(blades); tilt.v = 260; });
+hero.addEventListener("pointermove", (e) => { if (e.pointerType === "mouse" && !Fan.still) aim = mix(.86, 1.1, e.clientX / innerWidth); });
+const wave = () => { flick(blades); tilt.v = 260; };
+fan.addEventListener("click", wave);
+fan.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); if (!e.repeat) wave(); } });
 whileSeen(hero, (dt, now) => {
   const w = innerWidth, h = $(".pin", hero).clientHeight, p = Fan.still ? 0 : through(hero), z = ramp(p, .08, .82);
   const small = w < 820, s0 = small ? w / 330 : Math.min(w / 560, h / 305);
@@ -182,7 +184,7 @@ whileSeen(hero, (dt, now) => {
   const x0 = small ? w * .44 : w * .7, y0 = h * (small ? .99 : 1) - (small ? 34 : 12) * s0 * .4;
   const cx = mix(x0, w / 2, Math.min(1, z * 1.6)), cy = mix(y0, h / 2 + Math.sin(a) * r, Math.min(1, z * 1.6));
   g.setAttribute("transform", `translate(${cx} ${cy}) scale(${s}) rotate(${tilt.step(dt) * (1 - z) - 0})`);
-  const o = blades.map((b, k) => b.step(dt) * mix(aim, 1, z) + Math.sin(now * 1.3 + k * .7) * .008);
+  const o = blades.map((b, k) => b.step(dt) * mix(aim, 1, z) + (Fan.still ? 0 : Math.sin(now * 1.3 + k * .7) * .008));
   turnBlades(g, (k) => mix(o[k], 1, z));
   const copy = $(".copy", hero);
   copy.style.opacity = 1 - ramp(p, .05, .35); copy.style.transform = `translateY(${-p * 260}px)`;
