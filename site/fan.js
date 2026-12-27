@@ -1,10 +1,6 @@
 // The Saihai mark, taken from assets/logo/logo.py, and the motion helpers of the landing page.
 // The pivot is 0,0 and y points down. `a` is a blade's angle in degrees, `p` its four
 // corners: root, end, end, root.
-// The choice is in the address when the browser keeps no storage for the page.
-const wish = new URLSearchParams(location.search).get("motion") ??
-  (() => { try { return localStorage.getItem("saihai-motion"); } catch { return null; } })();
-const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 const Fan = {
   blades: [
@@ -17,7 +13,8 @@ const Fan = {
   ],
   grip: "M-34.218 20.748L201.006 -112.569L244.593 -68.982A480 480 0 0 0 46.542 22.617L74.827 50.901A80 80 0 0 1 -34.218 20.748Z",
   gripAngle: 22.5,
-  still: calm && wish !== "play",
+  // Where the system asks for less motion, the zoom, the sway and the slides go; the fan still opens.
+  calm: matchMedia("(prefers-reduced-motion: reduce)").matches,
   install: "curl -fsSL https://raw.githubusercontent.com/tarabakz25/saihai/main/scripts/install.sh | sh",
 };
 
@@ -37,7 +34,6 @@ class Spring {
     Object.assign(this, { x, to: x, v: 0, stiffness, damping });
   }
   step(dt) {
-    if (Fan.still) return (this.x = this.to);
     for (let left = Math.min(dt, 0.05); left > 0; left -= 1 / 240) {
       const h = Math.min(left, 1 / 240);
       this.v += ((this.to - this.x) * this.stiffness - this.v * this.damping) * h;
@@ -109,22 +105,4 @@ function copyButtons(done) {
   }));
 }
 document.documentElement.classList.add("js");
-document.documentElement.classList.toggle("still", Fan.still);
-
-// Where the system asks for less motion the page stays still, and offers to move.
-if (calm) addEventListener("DOMContentLoaded", () => {
-  const b = document.createElement("button");
-  b.className = "motion";
-  b.textContent = Fan.still ? "Play the animations" : "Stop the animations";
-  b.style.cssText = "position:fixed;right:18px;bottom:18px;z-index:99;min-height:46px;padding:0 20px;border:0;border-radius:99px;background:#111;color:#fff;font:600 15px system-ui;box-shadow:0 0 0 2px #fff;cursor:pointer";
-  b.onclick = () => {
-    const to = new URL(location.href);
-    to.hash = "";
-    to.searchParams.delete("motion");
-    try { Fan.still ? localStorage.setItem("saihai-motion", "play") : localStorage.removeItem("saihai-motion"); }
-    catch { if (Fan.still) to.searchParams.set("motion", "play"); }
-    scrollTo(0, 0);
-    if (to.href === location.href) location.reload(); else location.replace(to);
-  };
-  document.body.append(b);
-});
+document.documentElement.classList.toggle("calm", Fan.calm);

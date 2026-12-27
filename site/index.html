@@ -22,7 +22,7 @@ a{color:inherit}
 .wrap{padding-inline:max(4vw,18px)}
 .btn{display:inline-flex;align-items:center;min-height:52px;padding:0 24px;border:0;background:var(--ink);color:#fff;font:inherit;font-weight:700;text-decoration:none;cursor:pointer;clip-path:polygon(0 0,100% 0,calc(100% - 14px) 100%,0 100%);transition:padding .35s cubic-bezier(.2,1.6,.4,1)}
 .btn:hover{padding-right:44px}.btn:focus-visible,.hero .fan:focus-visible{outline-offset:-7px}.btn.white{background:#fff;color:var(--ink)}
-header{position:fixed;inset:0 0 auto;z-index:9;display:flex;align-items:center;gap:26px;height:66px;color:#fff;transition:transform .5s cubic-bezier(.2,1,.3,1),background .3s}header.on{background:var(--ink)}header.away{transform:translateY(-110%)}
+header{position:fixed;inset:0 0 auto;z-index:9;display:flex;align-items:center;gap:26px;height:66px;color:#fff;transition:background .2s}header.on{background:var(--ink)}
 header a{text-decoration:none;font-weight:650;font-size:15px}header a:hover{text-decoration:underline;text-underline-offset:4px}
 header .home{display:flex;align-items:center;gap:10px;margin-right:auto;font-size:20px;font-weight:850;font-stretch:115%}
 header svg{width:42px;fill:currentColor;overflow:visible}
@@ -103,7 +103,8 @@ footer p{margin-right:auto;max-width:46em}
  .inbox .wrap,.roles li{grid-template-columns:1fr}.hand{margin-right:12%;height:390px;margin-bottom:50px}
 }
 header nav{display:flex;gap:26px}
-.still *{animation:none!important;transition:none!important}.still .hero{height:100svh}.still .story{margin:0}.still .rise{opacity:1;transform:none}
+.calm h1 b,.calm .ask i{animation:none}.calm .hero{height:100svh}.calm .story{margin-top:0}.calm .caps li{transform:none;transition:opacity .25s}
+.calm .rise{transform:none;transition:opacity .6s}.calm .hand article.gone{transform:none;opacity:0;transition:opacity .3s,visibility 0s .3s}
 </style>
 </head>
 <body>
@@ -168,23 +169,23 @@ reveal(); copyButtons(() => { flick(last); });
 const hero = $(".hero"), fan = $(".hero .fan"), g = $("g", fan);
 g.innerHTML = fanMarkup();
 const lag = (n, k0, d) => Array.from({ length: 6 }, (_, k) => new Spring(n, k0 - k * 9, d));
-const blades = lag(0, 130, 9), tilt = new Spring(-60, 60, 9);
-let aim = 1, held = false;
+const blades = lag(0, 130, 9), tilt = new Spring(Fan.calm ? 0 : -60, 60, 9);
+let aim = 1;
 const flick = (set) => { set.forEach((s, k) => { s.to = 0; setTimeout(() => (s.to = 1), 260 + (5 - k) * 45); }); };
 setTimeout(() => { tilt.to = 0; blades.forEach((s, k) => setTimeout(() => (s.to = 1), (5 - k) * 70)); }, 250);
-hero.addEventListener("pointermove", (e) => { if (e.pointerType === "mouse" && !Fan.still) aim = mix(.86, 1.1, e.clientX / innerWidth); });
-const wave = () => { flick(blades); tilt.v = 260; };
+hero.addEventListener("pointermove", (e) => { if (e.pointerType === "mouse" && !Fan.calm) aim = mix(.86, 1.1, e.clientX / innerWidth); });
+const wave = () => { flick(blades); if (!Fan.calm) tilt.v = 260; };
 fan.addEventListener("click", wave);
 fan.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); if (!e.repeat) wave(); } });
 whileSeen(hero, (dt, now) => {
-  const w = innerWidth, h = $(".pin", hero).clientHeight, p = Fan.still ? 0 : through(hero), z = ramp(p, .08, .82);
+  const w = innerWidth, h = $(".pin", hero).clientHeight, p = Fan.calm ? 0 : through(hero), z = ramp(p, .08, .82);
   const small = w < 820, s0 = small ? w / 330 : Math.min(w / 560, h / 305);
   const s = s0 * Math.pow(26, z), r = 118 * s, a = 90 * Math.PI / 180;
   // The point that the zoom heads for lies inside the upright blade.
   const x0 = small ? w * .44 : w * .7, y0 = h * (small ? .99 : 1) - (small ? 34 : 12) * s0 * .4;
   const cx = mix(x0, w / 2, Math.min(1, z * 1.6)), cy = mix(y0, h / 2 + Math.sin(a) * r, Math.min(1, z * 1.6));
   g.setAttribute("transform", `translate(${cx} ${cy}) scale(${s}) rotate(${tilt.step(dt) * (1 - z) - 0})`);
-  const o = blades.map((b, k) => b.step(dt) * mix(aim, 1, z) + (Fan.still ? 0 : Math.sin(now * 1.3 + k * .7) * .008));
+  const o = blades.map((b, k) => b.step(dt) * mix(aim, 1, z) + (Fan.calm ? 0 : Math.sin(now * 1.3 + k * .7) * .008));
   turnBlades(g, (k) => mix(o[k], 1, z));
   const copy = $(".copy", hero);
   copy.style.opacity = 1 - ramp(p, .05, .35); copy.style.transform = `translateY(${-p * 260}px)`;
@@ -220,7 +221,7 @@ const tell = (p) => {
     l.state.setAttribute("x", x1); l.state.setAttribute("text-anchor", "end"); l.state.setAttribute("y", y0 + k * gap - 9); l.state.setAttribute("opacity", shown);
     l.state.textContent = f >= 1 ? `Pull request #${131 + k}` : stuck ? "Needs you" : p >= a ? "Running" : "Waiting";
     l.state.classList.toggle("stuck", stuck);
-    l.el.setAttribute("transform", stuck ? `translate(${Math.sin(p * 900) * 4} 0)` : "");
+    l.el.setAttribute("transform", stuck && !Fan.calm ? `translate(${Math.sin(p * 900) * 4} 0)` : "");
   });
   // The grip stands upright beside the lanes, then lies down again.
   const gs = mix(s, Math.min(s, H / 660), lane);
@@ -228,13 +229,9 @@ const tell = (p) => {
   const now = [.17, .35, .55, .74].filter((x) => p > x).length;
   caps.forEach((c, i) => c.classList.toggle("on", i === now));
   say.textContent = WORDS.slice(0, Math.round(clamp(p / .1) * WORDS.length));
-  const out = ramp(p, .13, .19); ask.style.transform = `scale(${1 - out}) rotate(${out * 25}deg)`; ask.style.visibility = out >= 1 ? "hidden" : "";
+  const out = ramp(p, .13, .19); ask.style.transform = `scale(${1 - out}) rotate(${out * 25}deg)`; if (Fan.calm) { ask.style.transform = ""; ask.style.opacity = 1 - out; } ask.style.visibility = out >= 1 ? "hidden" : "";
 };
-if (Fan.still) {
-  story.style.height = "auto"; $(".pin", story).style.cssText = "position:static;height:auto"; $(".caps").style.gap = "40px";
-  caps.forEach((c) => { c.style.cssText = "grid-area:auto;opacity:1;visibility:visible;transform:none"; }); stage.style.height = "600px"; ask.remove();
-  const once = () => { tell(.64); }; once(); addEventListener("resize", once);
-} else whileSeen(story, () => tell(through(story)));
+whileSeen(story, () => tell(through(story)));
 
 // ---- the Inbox
 const CARDS = [
@@ -259,14 +256,14 @@ whileSeen(hand, (dt) => { const o = done.map((b) => b.step(dt)); turnBlades($(".
 
 // ---- names stretch as they pass; the last fan opens as you arrive
 const names = $$(".roles strong");
-whileSeen($(".roles"), () => names.forEach((n, i) => { if (Fan.still) return; const p = ramp(passing(n), .02, .42); n.style.setProperty("--w", mix(62, 118, p) + "%"); n.style.transform = `translateX(${(1 - p) * (i % 2 ? -18 : 18)}vw)`; }));
+whileSeen($(".roles"), () => names.forEach((n, i) => { if (Fan.calm) return; const p = ramp(passing(n), .02, .42); n.style.setProperty("--w", mix(62, 118, p) + "%"); n.style.transform = `translateX(${(1 - p) * (i % 2 ? -18 : 18)}vw)`; }));
 const last = lag(0, 110, 9);
 const near = new IntersectionObserver(([e]) => last.forEach((s, k) => setTimeout(() => (s.to = e.isIntersecting ? 1 : 0), (5 - k) * 60)), { threshold: .25 });
 near.observe($("#last"));
 whileSeen($("#last"), (dt) => { const o = last.map((b) => b.step(dt)); turnBlades($("#last"), (k) => o[k]); });
-// The header steps aside on the way down and returns on the way up.
-let was = 0;
-addEventListener("scroll", () => { const y = scrollY; $("header").classList.toggle("away", y > was && y > 90); $("header").classList.toggle("on", y > innerHeight * .5); was = y; }, { passive: true });
+// Past the top the header gets a ground of its own, so that it reads on every section.
+const ground = () => $("header").classList.toggle("on", scrollY > 8);
+addEventListener("scroll", ground, { passive: true }); ground();
 // The mark in the header opens as you read.
 const nav = lag(0, 150, 14);
 whileSeen($("header"), (dt) => { const p = scrollY / Math.max(1, document.body.scrollHeight - innerHeight); nav.forEach((s) => (s.to = .12 + p * .88)); const o = nav.map((s) => s.step(dt)); turnBlades($("#nav"), (k) => o[k]); });
