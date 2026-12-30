@@ -7,10 +7,15 @@ mod editor;
 use crate::state::*;
 use crate::ui::glyph::*;
 use crate::ui::log::{Log, Source};
+use crate::ui::mention::{Mentions, draw_piece};
 use crate::ui::parts::*;
+use crate::ui::picture::{Pictures, sent, to_send};
+use crate::ui::prose::Prose;
+use crate::ui::side::Side;
 use crate::ui::slash::SlashMenu;
 use crate::ui::steps::{Key, Opened, Row, rows};
 use crate::ui::theme::*;
+use crate::ui::usage::UsageMenu;
 use crate::ui::work;
 use crate::ui::writing::show_markdown;
 use aside::{Aside, task_link};
@@ -55,6 +60,8 @@ pub struct Thread {
     turned: Option<Key>,
     input: Entity<TextareaState>,
     slash: Entity<SlashMenu>,
+    pictures: Entity<Pictures>,
+    usage: Entity<UsageMenu>,
     /// The buttons whose work is under way.
     busy: HashSet<&'static str>,
     discarding: bool,
@@ -93,6 +100,18 @@ impl Thread {
             cx.new(|cx| SlashMenu::new(&input, vec![], agent, window, cx))
         };
         cx.observe(&slash, |_, _, cx| cx.notify()).detach();
+        // The agent works in a copy of the repository, so files are named in full.
+        let pictures = cx.new(|cx| Pictures::new(&input, Default::default(), cx));
+        cx.observe(&pictures, |_, _, cx| cx.notify()).detach();
+        let usage = {
+            let id = task_id.clone();
+            let whose = move |now: &Snapshot| {
+                let task = now.task(&id)?;
+                let own = |s: &&Session| Some(&s.id) == task.session_id.as_ref();
+                Some((task.agent, now.sessions.iter().find(own).cloned()))
+            };
+            cx.new(|cx| UsageMenu::new(&input, whose, cx))
+        };
         let list = ListState::new(0, ListAlignment::Top, px(600.));
         list.set_follow_mode(FollowMode::Tail);
         Self {
@@ -108,6 +127,8 @@ impl Thread {
             turned: None,
             input,
             slash,
+            pictures,
+            usage,
             busy: HashSet::new(),
             discarding: false,
             details: false,
@@ -158,7 +179,7 @@ impl Thread {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value();
-        if text.trim().is_empty() {
+        if self.busy.contains("send") || text.trim().is_empty() {
             return;
         }
         let (engine, id, message) = (
@@ -166,15 +187,20 @@ impl Thread {
             self.task_id.clone(),
             text.trim().to_string(),
         );
-        let work = async move { engine.message_task(&id, &message).await };
+        let attached = self.pictures.read(cx).held(cx);
+        let renderer = cx.svg_renderer();
+        let work = async move {
+            let images = to_send(&attached, renderer)?;
+            engine.message_task(&id, &message, images).await
+        };
         let sent = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             this.list.set_follow_mode(FollowMode::Tail);
-            this.input.update(cx, |input, cx| {
-                // Whatever was typed meanwhile is the next message.
-                if input.value() == text {
-                    input.set_value("", window, cx);
-                }
-            });
+            // Whatever was typed meanwhile is the next message.
+            if this.input.read(cx).value() == text {
+                this.input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                this.pictures.update(cx, |held, cx| held.clear(cx));
+            }
         };
         self.act("send", work, sent, window, cx);
     }
@@ -344,25 +370,36 @@ impl Thread {
                 request(from, text.clone()).into_any_element()
             }
             Event::Agent { text } => prose("text", text.clone()).into_any_element(),
-            Event::Human { text, refs } => div()
+            Event::Human { text, refs, images } => div()
                 .flex()
-                .justify_end()
-                .child(
-                    div()
-                        .max_w(relative(0.78))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .px(px(15.))
-                        .py(px(11.))
-                        .rounded(px(12.))
-                        .bg(SELECTED)
-                        .when(!refs.is_empty(), |bubble| {
-                            let refs = refs.iter().map(|item| reference(item, cx));
-                            bubble.child(div().flex().flex_wrap().gap(px(6.)).children(refs))
-                        })
-                        // Two spaces, or Markdown runs the lines together.
-                        .child(prose("text", text.replace('\n', "  \n"))),
+                .flex_col()
+                .items_end()
+                .gap(px(8.))
+                .when(!images.is_empty(), |said| {
+                    said.child(sent(entry.seq, images))
+                })
+                .when(
+                    !Mentions::new(images).are_all(text) || !refs.is_empty(),
+                    |said| {
+                        said.child(
+                            div()
+                                .max_w(relative(0.78))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .px(px(15.))
+                                .py(px(11.))
+                                .rounded(px(12.))
+                                .bg(SELECTED)
+                                .when(!refs.is_empty(), |bubble| {
+                                    let refs = refs.iter().map(|item| reference(item, cx));
+                                    bubble
+                                        .child(div().flex().flex_wrap().gap(px(6.)).children(refs))
+                                })
+                                // Two spaces, or Markdown runs the lines together.
+                                .child(prose("text", text.replace('\n', "  \n")).mentions(images)),
+                        )
+                    },
                 )
                 .into_any_element(),
             Event::Notice { text } => notice(text).into_any_element(),
@@ -549,6 +586,7 @@ impl Thread {
     }
 
     fn composer(&self, task: &Task, window: &Window, cx: &mut Context<Self>) -> Div {
+        let pictures = !self.pictures.read(cx).held(cx).is_empty();
         let empty = self.input.read(cx).value().trim().is_empty();
         let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let sending = self.busy.contains("send");
@@ -569,6 +607,8 @@ impl Thread {
                         .border_1()
                         .border_color(if focused { LINE_STRONG } else { LINE_CARD })
                         .map(|frame| SlashMenu::around(&self.slash, frame, cx))
+                        .map(|frame| Pictures::around(&self.pictures, frame))
+                        .when(pictures, |frame| frame.child(self.pictures.clone()))
                         .child(
                             div()
                                 .flex()
@@ -580,15 +620,22 @@ impl Thread {
                                     div().flex_1().min_w_0().child(
                                         Textarea::new(&self.input)
                                             .appearance(false)
+                                            .on_paste(Pictures::paste(&self.pictures))
+                                            .token(draw_piece)
+                                            .on_token_click(Pictures::open(&self.pictures))
                                             .aria_label("Message this agent")
                                             .text_size(px(14.)),
                                     ),
                                 )
+                                .child(icon_button("attach", Glyph::Clip, "Attach files").on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.pictures.update(cx, |held, cx| held.choose(window, cx))
+                                    }),
+                                ))
+                                .child(self.usage.clone())
                                 .child(
-                                    while_busy(icon_button("send", Glyph::Send, "Send"), sending)
-                                        .disabled(empty || sending)
-                                        .bg(SELECTED)
-                                        .rounded(px(8.))
+                                    send_button("send", "Send", !empty && !sending, cx)
+                                        .loading(sending)
                                         .on_click(
                                             cx.listener(|this, _, window, cx| {
                                                 this.send(window, cx)
@@ -665,7 +712,7 @@ fn consequence(task: &Task) -> &'static str {
     }
 }
 
-fn prose(id: &'static str, text: String) -> component::text::TextView {
+fn prose(id: &'static str, text: String) -> Prose {
     markdown(id, text)
         .text_size(px(14.))
         .line_height(relative(1.75))
@@ -778,10 +825,19 @@ impl Render for Thread {
         self.follow(&now, window, cx);
         let width = f32::from(window.viewport_size().width) - sidebar - 8.;
         let narrow = width < NARROW;
+        // What an agent changed needs more room than what it is about.
         let beside = if self.aside.read(cx).is_wide() {
-            (width * 0.46).min(620.)
+            Side {
+                name: "thread-wide",
+                usual: (width * 0.46).min(620.),
+                least: 300.,
+            }
         } else {
-            300.
+            Side {
+                name: "thread",
+                usual: 300.,
+                least: 240.,
+            }
         };
         self.discarding &= !task.is_active() && task.worktree.is_some();
         panel()
@@ -802,15 +858,7 @@ impl Render for Thread {
                         body.child(div().size_full().child(self.aside.clone()))
                     })
                     .when(!narrow && details, |body| {
-                        body.child(
-                            div()
-                                .w(px(beside))
-                                .h_full()
-                                .flex_none()
-                                .border_l_1()
-                                .border_color(LINE)
-                                .child(self.aside.clone()),
-                        )
+                        body.child(beside.frame(width, self.aside.clone(), cx))
                     }),
             )
     }

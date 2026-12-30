@@ -170,14 +170,13 @@ impl Render for CommentBox {
                             }))
                     }))
                     .when(!wide, |line| line.child(div().flex_1()))
-                    .child(key_hint("⌘↩"))
                     .when(self.place.is_some(), |line| {
                         let cancel = ghost("cancel", "Cancel").disabled(self.busy);
                         line.child(cancel.on_click(cx.listener(|_, _, _, cx| cx.emit(Done))))
                     })
                     .child(
-                        while_busy(secondary("comment", "Comment"), self.busy)
-                            .when(blank, |button| button.disabled(true))
+                        send_button("comment", "Comment ⌘↩", !blank && !self.busy, cx)
+                            .loading(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
                     ),
             )

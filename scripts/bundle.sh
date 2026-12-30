@@ -25,8 +25,8 @@ cp "$root/assets/AppIcon.icns" "$app/Contents/Resources/"
 mkdir "$app/Contents/Resources/Licenses"
 cp "$root/LICENSE" "$app/Contents/Resources/Licenses/Saihai-LICENSE.txt"
 "$root/scripts/licenses.py" >"$app/Contents/Resources/Licenses/Third-party.txt"
-# The fonts are compiled into the binary; their licenses must travel with it.
-for license in "$root"/crates/app/assets/fonts/*-LICENSE.txt; do
+# Fonts and icons are compiled into the binary; their licenses must travel with it.
+for license in "$root"/crates/app/assets/{fonts,material}/*-LICENSE.txt; do
   [[ ! -f "$license" ]] || cp "$license" "$app/Contents/Resources/Licenses/"
 done
 

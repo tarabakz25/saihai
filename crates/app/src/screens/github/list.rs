@@ -5,6 +5,7 @@ mod filter;
 use super::arrange::*;
 use super::*;
 use filter::Filtering;
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, SelectAll};
 use gpui_kit::component::popover::Popover;
@@ -1045,35 +1046,41 @@ pub fn option(id: String, label: String, mark: Option<AnyElement>, on: bool) -> 
 
 // ---- The bar above, and what went wrong with GitHub ----
 
+/// Syncs with GitHub, and shows how that stands.
+fn sync_button(cx: &App) -> Button {
+    let state = State::get(cx);
+    let sync = &state.now.sync;
+    let latest = sync.values().filter_map(|sync| sync.synced_at).max();
+    let failed = sync.values().any(|sync| sync.error.is_some());
+    let (look, label) = match latest {
+        _ if state.syncing() => (SyncLook::Working, "Syncing with GitHub".to_string()),
+        Some(at) if !failed => {
+            let label = format!("Synced {} ago. Sync again ⌘R", ago(at));
+            (SyncLook::Done, label)
+        }
+        _ => (SyncLook::Behind, "Sync with GitHub now ⌘R".to_string()),
+    };
+    let label = SharedString::from(label);
+    Button::new("sync")
+        .ghost()
+        .size(px(32.))
+        .child(sync_icon(look))
+        .accessibility_label(label.clone())
+        .tooltip(label)
+        .on_click(|_, _, cx| State::sync(cx))
+}
+
 /// The top of a list screen: its name, how fresh it is, and `more`.
 pub fn list_header(name: &'static str, more: impl IntoIterator<Item = Button>, cx: &App) -> Div {
-    let now = &State::get(cx).now;
-    let synced = now.sync.values().filter_map(|sync| sync.synced_at).max();
-    let text = match synced {
-        Some(at) => format!("Synced {} ago", ago(at)),
-        None => "Not synced yet".into(),
-    };
     header(cx)
         .child(title(name).flex_1().min_w_0())
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(12.))
-                .text_color(TEXT_MUTED)
-                .child(text),
-        )
-        .child(
-            icon_button("sync", Glyph::Refresh, "Sync with GitHub now ⌘R")
-                .on_click(|_, _, cx| State::get(cx).engine.sync_now()),
-        )
+        .child(sync_button(cx))
         .children(more)
 }
 
 pub fn sync_strip(cx: &App) -> Option<Div> {
     let now = &State::get(cx).now;
-    let again = || {
-        secondary("sync-again", "Try again").on_click(|_, _, cx| State::get(cx).engine.sync_now())
-    };
+    let again = || secondary("sync-again", "Try again").on_click(|_, _, cx| State::sync(cx));
     if signed_out(now) {
         return Some(strip(ORANGE, SIGN_IN, [again()]));
     }

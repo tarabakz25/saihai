@@ -98,7 +98,7 @@ fn entry(face: AnyElement, name: String, what: String, at: Millis, said: Option<
     )
 }
 
-fn bubble(comment: &Comment) -> Div {
+fn bubble(detail: &PullDetail, comment: &Comment, cx: &App) -> Div {
     div()
         .mt(px(7.))
         .px(px(14.))
@@ -108,10 +108,7 @@ fn bubble(comment: &Comment) -> Div {
         .border_color(LINE)
         .bg(CARD)
         .line_height(relative(1.7))
-        .child(markdown(
-            SharedString::from(comment.id.clone()),
-            comment.body.clone(),
-        ))
+        .child(said(comment.id.clone(), detail, comment, cx))
 }
 
 impl PullScreen {
@@ -168,7 +165,8 @@ impl PullScreen {
                 Some(verdict) => marked(&who, verdict, 20., cx),
                 None => who.avatar(22., cx),
             };
-            let said = happened.said.map(bubble);
+            let said = happened.said.zip(self.detail.as_deref());
+            let said = said.map(|(comment, detail)| bubble(detail, comment, cx));
             entry(face(picture), who.name, happened.what, happened.at, said).into_any_element()
         }));
         if let Some(task) = page.task.filter(|task| task.is_active()) {

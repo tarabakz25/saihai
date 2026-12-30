@@ -314,7 +314,7 @@ impl Render for NewIssue {
                         )
                         .child(
                             secondary("check-sign-in", "Check again")
-                                .on_click(|_, _, cx| State::get(cx).engine.sync_now()),
+                                .on_click(|_, _, cx| State::sync(cx)),
                         ),
                 )
             })

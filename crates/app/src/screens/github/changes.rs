@@ -6,12 +6,16 @@ use super::*;
 use crate::ui::diff::{self, Line, LineKind};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// GitHub is asked for no more files than this.
 const FILE_LIMIT: usize = 100;
+
+const LINE_HEIGHT: Pixels = px(20.);
 
 /// One entry of the list. The numbers are places in the files, their lines
 /// and the comments.
@@ -37,6 +41,7 @@ pub struct Changes {
     marks: Vec<String>,
     rows: Vec<Row>,
     list: ListState,
+    width: Rc<Cell<Pixels>>,
     folded: HashSet<String>,
     /// Files the person has looked at, as path and version.
     viewed: HashSet<String>,
@@ -130,6 +135,7 @@ impl Changes {
             marks: vec![],
             rows: vec![],
             list: ListState::new(0, ListAlignment::Top, px(400.)),
+            width: Rc::default(),
             folded: HashSet::new(),
             viewed: saved.lines().map(str::to_string).collect(),
             writing: None,
@@ -169,6 +175,7 @@ impl Changes {
         let (range, count) = difference(&self.rows, &rows);
         if !range.is_empty() || count > 0 {
             self.list.splice(range, count);
+            guess_heights(&self.list, LINE_HEIGHT);
         }
         self.rows = rows;
         cx.notify();
@@ -350,7 +357,7 @@ impl Changes {
                     .py(px(6.))
                     .pl(px(80.))
                     .pr(px(14.))
-                    .child(remark(&detail.comments[comment], viewer.as_deref(), cx))
+                    .child(remark(&detail, &detail.comments[comment], viewer.as_deref(), cx))
                     .into_any_element()
             }
             Row::Write => match &self.writing {
@@ -384,11 +391,11 @@ fn code_frame() -> Div {
         .border_color(LINE)
         .font_family(MONO)
         .text_size(px(12.))
-        .line_height(px(20.))
+        .line_height(LINE_HEIGHT)
 }
 
 /// What somebody said about a line.
-fn remark(comment: &Comment, viewer: Option<&str>, cx: &App) -> Div {
+fn remark(detail: &PullDetail, comment: &Comment, viewer: Option<&str>, cx: &App) -> Div {
     let who = Who::person(&comment.author, viewer);
     div()
         .max_w(px(640.))
@@ -423,10 +430,7 @@ fn remark(comment: &Comment, viewer: Option<&str>, cx: &App) -> Div {
                         .child(ago(comment.created_at)),
                 ),
         )
-        .child(markdown(
-            SharedString::from(format!("said-{}", comment.id)),
-            comment.body.clone(),
-        ))
+        .child(said(format!("said-{}", comment.id), detail, comment, cx))
 }
 
 impl Render for Changes {
@@ -465,6 +469,7 @@ impl Render for Changes {
                         )
                         .size_full(),
                     )
+                    .child(keep_heights(&self.list, LINE_HEIGHT, &self.width))
                     .vertical_scrollbar(&self.list),
             )
     }

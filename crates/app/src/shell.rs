@@ -280,7 +280,7 @@ impl Render for Shell {
             .on_action(move |_: &GoIssues, _, cx| issues(cx))
             .on_action(move |_: &GoPulls, _, cx| pulls(cx))
             .on_action(|_: &GoBack, _, cx| State::back(cx))
-            .on_action(|_: &SyncNow, _, cx| State::get(cx).engine.sync_now())
+            .on_action(|_: &SyncNow, _, cx| State::sync(cx))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .when(sidebar_open, |shell| {
                 shell.child(
@@ -301,7 +301,8 @@ impl Render for Shell {
                     .when(!sidebar_open, |main| main.pl(px(8.)))
                     .child(screen),
             )
-            .when_some(self.overlay.as_ref(), |shell, (_, view)| {
+            .when_some(self.overlay.as_ref(), |shell, (overlay, view)| {
+                let picture = matches!(overlay, Overlay::Picture(_));
                 shell.child(
                     div()
                         .id("overlay")
@@ -311,9 +312,10 @@ impl Render for Shell {
                         .occlude()
                         .flex()
                         .justify_center()
-                        .items_start()
-                        .pt(px(110.))
-                        .bg(BACKDROP.alpha(0.62))
+                        .map(|backdrop| match picture {
+                            true => backdrop.items_center().bg(BACKDROP.alpha(0.86)),
+                            false => backdrop.items_start().pt(px(110.)).bg(BACKDROP.alpha(0.62)),
+                        })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| State::show(None, cx))
                         .child(
                             div()

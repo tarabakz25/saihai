@@ -256,6 +256,12 @@ impl Composer {
         let frame =
             nth!(frame, GoInbox => 0, GoReviews => 1, GoAgents => 2, GoIssues => 3, GoPulls => 4);
         frame
+            .when(self.models.permitting, |frame| {
+                frame.on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                    this.models.permitting = false;
+                    cx.notify();
+                }))
+            })
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
                 this.step_model(-1, cx);
                 cx.stop_propagation();
@@ -620,6 +626,7 @@ impl Composer {
                     .child(icon(Glyph::Shield, 14., TEXT_SUB))
                     .child(channel.permissions.label())
                     .child(Glyph::ArrowDown.draw(TEXT_MUTED))
+                    .on_any_mouse_down(keep_press)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.models.permitting = !this.models.permitting;
                         cx.notify();
@@ -641,6 +648,7 @@ impl Composer {
                         .bg(RAISED)
                         .shadow_lg()
                         .occlude()
+                        .on_any_mouse_down(keep_press)
                         .children(choices),
                 )
             })

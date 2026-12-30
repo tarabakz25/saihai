@@ -1,7 +1,7 @@
 //! Pages for the person's notifications on GitHub.
 
 use super::{Inbox, Tab, heading, lead, notifications};
-use crate::screens::github::{Who, open_issue, pill};
+use crate::screens::github::{Who, open_issue, opening, pill};
 use crate::state::*;
 use crate::ui::glyph::*;
 use crate::ui::parts::*;
@@ -152,7 +152,7 @@ impl Inbox {
                     ),
                 )
             })
-            .when_some(item, |page, item| page.children(words(item)))
+            .when_some(item, |page, item| page.children(words(item, cx)))
             .when(item.is_none(), |page| {
                 page.child(lead("Open it on GitHub to read the rest."))
             });
@@ -207,12 +207,12 @@ pub fn about(item: &GithubItem, now: &Snapshot, cx: &App) -> Div {
 }
 
 /// What was written when it was opened.
-pub fn words(item: &GithubItem) -> Option<AnyElement> {
+pub fn words(item: &GithubItem, cx: &App) -> Option<AnyElement> {
     if item.body.trim().is_empty() {
         return None;
     }
     let id = SharedString::from(format!("item-{}-{}", item.repo, item.number));
-    let text = markdown(id, item.body.clone())
+    let text = opening(id, item, cx)
         .text_size(px(14.))
         .line_height(relative(1.75))
         .text_color(TEXT_SOFT);

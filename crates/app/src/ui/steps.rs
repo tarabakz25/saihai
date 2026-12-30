@@ -591,6 +591,7 @@ mod tests {
         let event = Event::Human {
             text: "Do it".into(),
             refs: vec![],
+            images: vec![],
         };
         entry(seq, event)
     }

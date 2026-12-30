@@ -91,14 +91,18 @@ fn looks(text: &str) -> Vec<(Range<usize>, Look)> {
     if text.len() > LIMIT {
         return vec![];
     }
-    // The parser has been seen to panic on odd input.
-    let parse = || markdown::to_mdast(text, &options);
-    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse));
     let mut found = Vec::new();
-    if let Ok(Ok(root)) = parsed {
+    if let Some(root) = parse(text, &options) {
         walk(&root, text, &mut found);
     }
     found
+}
+
+pub(super) fn parse(text: &str, options: &markdown::ParseOptions) -> Option<Node> {
+    // The parser has been seen to panic on odd input.
+    let parse = || markdown::to_mdast(text, options);
+    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse));
+    parsed.ok()?.ok()
 }
 
 fn place(node: &Node) -> Range<usize> {

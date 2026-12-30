@@ -7088,6 +7088,7 @@ dependencies = [
  "chrono",
  "gpui-kit",
  "gpui_platform",
+ "image",
  "markdown",
  "saihai-core",
  "serde",

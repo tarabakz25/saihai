@@ -8,6 +8,7 @@ pub mod list;
 use crate::state::*;
 use crate::ui::glyph::*;
 use crate::ui::parts::*;
+use crate::ui::prose::Prose;
 use crate::ui::theme::*;
 use arrange::{Key, at_work};
 use gpui_kit::component::button::Button;
@@ -51,6 +52,34 @@ pub fn github_url(repo: &str, number: u64, kind: ItemKind) -> String {
         "pull"
     };
     format!("https://github.com/{repo}/{place}/{number}")
+}
+
+/// A text from GitHub, whose boxes can be ticked.
+pub fn passage(id: impl Into<ElementId>, at: Passage, body: &str, cx: &App) -> Prose {
+    let shown = State::get(cx).shown(&at, body);
+    markdown(id, shown.clone()).on_tick(move |ticked, window, cx| {
+        State::tick(at.clone(), shown.clone(), ticked, window, cx);
+    })
+}
+
+/// What was written when an issue or pull request was opened.
+pub fn opening(id: impl Into<ElementId>, item: &GithubItem, cx: &App) -> Prose {
+    let at = Passage {
+        repo: item.repo.clone(),
+        number: item.number,
+        comment: None,
+    };
+    passage(id, at, &item.body, cx)
+}
+
+/// What a comment on a pull request says.
+pub fn said(id: String, detail: &PullDetail, comment: &Comment, cx: &App) -> Prose {
+    let at = Passage {
+        repo: detail.repo.clone(),
+        number: detail.number,
+        comment: Some(comment.id.clone()),
+    };
+    passage(SharedString::from(id), at, &comment.body, cx)
 }
 
 /// Who has an item in hand, or wrote something.

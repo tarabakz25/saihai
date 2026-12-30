@@ -7,13 +7,18 @@ use super::github::*;
 use crate::state::*;
 use crate::ui::glyph::*;
 use crate::ui::parts::*;
+use crate::ui::side::Side;
 use crate::ui::theme::*;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use saihai_core::model::*;
 
-const PANE: f32 = 420.;
+const PANE: Side = Side {
+    name: "issue",
+    usual: 420.,
+    least: 320.,
+};
 /// Below this an open issue covers the list.
 const BESIDE: f32 = 900.;
 
@@ -22,8 +27,99 @@ pub struct Issues {
     open: Option<Key>,
     /// The channel to send to, when a repository has several.
     channel: Option<String>,
+    links: Links,
     /// Takes the keys while the issue covers the list.
     pane: FocusHandle,
+}
+
+/// The pull requests linked to the open issue.
+#[derive(Default)]
+struct Links {
+    /// The issue they were read for, and the sync that was the latest then.
+    of: Option<(Key, Option<Millis>)>,
+    pulls: Vec<PullLink>,
+    reading: Option<gpui_kit::Task<()>>,
+}
+
+/// The pull requests to show with an issue: the linked ones, and the one its
+/// task opened. Those that can still change come first, then what was merged.
+fn pulls_of(
+    now: &Snapshot,
+    repo: &str,
+    linked: &[PullLink],
+    opened: Option<(u64, &str)>,
+) -> Vec<PullLink> {
+    let mut pulls = linked.to_vec();
+    if let Some((number, title)) = opened
+        && !pulls.iter().any(|p| p.number == number && p.repo == repo)
+    {
+        pulls.push(PullLink {
+            repo: repo.into(),
+            number,
+            title: title.into(),
+            state: ItemState::Open,
+            draft: false,
+        });
+    }
+    // The copy of the pull request itself is read more often.
+    for pull in &mut pulls {
+        if let Some(item) = now.item(&pull.repo, pull.number) {
+            pull.title.clone_from(&item.title);
+            pull.state = item.state;
+            pull.draft = item.draft;
+        }
+    }
+    pulls.sort_by_key(|pull| {
+        let place = match pull.state {
+            ItemState::Open => 0,
+            ItemState::Merged => 1,
+            ItemState::Closed => 2,
+        };
+        (place, std::cmp::Reverse(pull.number))
+    });
+    pulls
+}
+
+fn pull_line(pull: &PullLink, here: &str) -> Stateful<Div> {
+    let (glyph, color) = item_look(ItemKind::PullRequest, pull.state);
+    let (color, state) = match pull.state {
+        ItemState::Open if pull.draft => (TEXT_MUTED, "Draft"),
+        ItemState::Open => (color, "Open"),
+        ItemState::Merged => (color, "Merged"),
+        ItemState::Closed => (color, "Closed"),
+    };
+    let name = if pull.repo == here {
+        format!("#{}", pull.number)
+    } else {
+        format!("{}#{}", pull.repo, pull.number)
+    };
+    let to = Route::Pull {
+        repo: pull.repo.clone(),
+        number: pull.number,
+    };
+    row(SharedString::from(format!("issue-pull-{name}")), false)
+        .role(Role::Link)
+        .aria_label(format!("Open pull request {name}, {}, {state}", pull.title))
+        .gap(px(8.))
+        .h(px(26.))
+        .px(px(6.))
+        .child(glyph.draw(color))
+        .child(div().flex_none().text_color(ACCENT).child(name))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(pull.title.clone()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(color)
+                .child(state),
+        )
+        .on_click(move |_, _, cx| State::go(to.clone(), cx))
 }
 
 /// Where the selected issues can go.
@@ -72,6 +168,7 @@ impl Issues {
             list,
             open: None,
             channel: None,
+            links: Links::default(),
             pane: cx.focus_handle(),
         }
     }
@@ -80,6 +177,46 @@ impl Issues {
         self.open = None;
         self.list.read(cx).focus.clone().focus(window, cx);
         cx.notify();
+    }
+
+    /// Reads the pull requests of the open issue: the saved ones right away,
+    /// and what GitHub says when it is opened and after every sync.
+    fn follow_links(&mut self, cx: &mut Context<Self>) {
+        let state = State::get(cx);
+        let of = self.open.clone().map(|key| {
+            let synced = state.now.sync.get(&key.0).and_then(|sync| sync.synced_at);
+            (key, synced)
+        });
+        if self.links.of == of {
+            return;
+        }
+        let Some((key, _)) = &of else {
+            self.links = Links::default();
+            return;
+        };
+        let (repo, number) = key.clone();
+        if self.links.of.as_ref().map(|(key, _)| key) != Some(key) {
+            self.links.pulls = state.engine.linked_pulls(&repo, number);
+        }
+        self.links.of = of;
+        let engine = state.engine.clone();
+        let read = state
+            .runtime
+            .spawn(async move { engine.load_linked_pulls(&repo, number).await });
+        self.links.reading = Some(cx.spawn(async move |this, cx| match read.await {
+            Ok(Ok(pulls)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.links.pulls = pulls;
+                    cx.notify();
+                });
+            }
+            // The saved ones stay, and the next sync tries again.
+            Ok(Err(error)) => tracing::warn!(
+                error = format!("{error:#}"),
+                "could not read the pull requests of an issue"
+            ),
+            Err(_) => {}
+        }));
     }
 
     fn send(channel: &str, issues: &[Key], cx: &mut App) {
@@ -276,23 +413,22 @@ impl Issues {
                 }),
             ))
             .children(task.map(|task| detail("Thread", thread_link("issue-thread", &now, task))))
-            .children(task.and_then(|task| task.pr_number).map(|pull| {
-                let to = Route::Pull {
-                    repo: repo.clone(),
-                    number: pull,
-                };
-                let link = row("issue-pull", false)
-                    .role(Role::Link)
-                    .aria_label(format!("Open pull request #{pull}"))
-                    .text_color(ACCENT)
-                    .child(format!("#{pull}"))
-                    .on_click(move |_, _, cx| State::go(to.clone(), cx));
-                detail("Pull request", link)
-            }))
             .child(detail(
                 "Edited",
                 div().child(format!("{} ago", ago(item.updated_at))),
             ));
+        let opened = task.and_then(|task| Some((task.pr_number?, task.title.as_str())));
+        let pulls = pulls_of(&now, repo, &self.links.pulls, opened);
+        let pulls = (!pulls.is_empty()).then(|| {
+            let lines = pulls.iter().map(|pull| pull_line(pull, repo));
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(div().text_color(TEXT_MUTED).child("Pull requests"))
+                // The text of the lines stands below the heading.
+                .child(div().mx(px(-6.)).flex().flex_col().children(lines))
+        });
         let send = self.send_one(&now, item, cx);
         pane.child(
             div()
@@ -341,6 +477,7 @@ impl Issues {
                     )
                 })
                 .child(facts)
+                .children(pulls)
                 .children(send)
                 .child(div().h(px(1.)).flex_none().bg(LINE))
                 .child(match item.body.trim() {
@@ -348,11 +485,12 @@ impl Issues {
                         .text_color(TEXT_MUTED)
                         .child("No description.")
                         .into_any_element(),
-                    body => div()
+                    _ => div()
                         .line_height(relative(1.7))
-                        .child(markdown(
+                        .child(opening(
                             SharedString::from(format!("body-{repo}-{number}")),
-                            body.to_string(),
+                            item,
+                            cx,
                         ))
                         .into_any_element(),
                 }),
@@ -401,11 +539,13 @@ impl Render for Issues {
                 .update(cx, |list, cx| list.point_at(wanted.clone(), cx));
             self.open = Some(wanted);
         }
-        let beside = room(window, cx) >= BESIDE;
+        self.follow_links(cx);
+        let room = room(window, cx);
+        let beside = room >= BESIDE;
         let covered = self.open.is_some() && !beside;
         self.list.update(cx, |list, cx| {
             list.beside = if self.open.is_some() && beside {
-                PANE
+                PANE.width(room, cx)
             } else {
                 0.
             };
@@ -446,7 +586,7 @@ impl Render for Issues {
                         )
                     })
                     .children(open.map(|open| match beside {
-                        true => open.flex_none().w(px(PANE)).border_l_1().border_color(LINE),
+                        true => PANE.frame(room, open, cx),
                         false => open.flex_1().min_w_0(),
                     })),
             )
@@ -477,6 +617,41 @@ mod tests {
             auto_pr: true,
             created_at: 0,
         }
+    }
+
+    #[test]
+    fn an_issue_shows_each_of_its_pull_requests_once() {
+        use super::super::github::arrange::tests::item;
+        let link = |number, state| PullLink {
+            repo: "me/app".into(),
+            number,
+            title: "As linked".into(),
+            state,
+            draft: false,
+        };
+        let mut merged = item("me/app", 3, ItemKind::PullRequest);
+        merged.state = ItemState::Merged;
+        let now = Snapshot {
+            items: std::sync::Arc::new(vec![merged]),
+            ..Default::default()
+        };
+        let linked = [
+            link(2, ItemState::Closed),
+            link(3, ItemState::Open),
+            link(4, ItemState::Open),
+        ];
+        let shown = |opened| -> Vec<_> {
+            let pulls = pulls_of(&now, "me/app", &linked, opened);
+            pulls.iter().map(|p| (p.number, p.state)).collect()
+        };
+        let known = [
+            (4, ItemState::Open),
+            (3, ItemState::Merged),
+            (2, ItemState::Closed),
+        ];
+        assert_eq!(shown(None), known);
+        assert_eq!(shown(Some((4, "Task"))), known);
+        assert_eq!(shown(Some((5, "Task")))[0], (5, ItemState::Open));
     }
 
     #[test]

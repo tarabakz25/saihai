@@ -590,6 +590,8 @@ async fn commands_reach_the_agent_as_they_are() {
     assert!(main.prompt.contains("under way"), "{}", main.prompt);
     main.end();
     assert!(!has_text(&w.conversation(), "/tidy finished."));
+    // Or it would be told to continue.
+    w.until_done().await;
 
     // In a new conversation, what came before waits for the next message.
     w.restart().await;
@@ -641,4 +643,70 @@ async fn the_log_tells_thoughts_from_words_and_where_a_turn_ends() {
     assert_eq!(thought, "Where is the door?");
     assert_eq!(last, "There.");
     assert!((before..=now()).contains(began));
+}
+
+fn screenshot(name: &str) -> NewImage {
+    NewImage {
+        name: name.into(),
+        bytes: b"a picture".to_vec(),
+    }
+}
+
+/// Where the images of the last message are.
+fn images_in(log: &[Event]) -> Vec<std::path::PathBuf> {
+    let last = log.iter().rev().find_map(|event| match event {
+        Event::Human { images, .. } => Some(images.clone()),
+        _ => None,
+    });
+    last.unwrap()
+}
+
+#[tokio::test]
+async fn agents_are_told_where_attached_images_are() {
+    let mut w = World::local().await;
+    // An image says enough by itself.
+    w.send_all(
+        "",
+        vec![],
+        vec![screenshot("../a `b`.png"), screenshot("b.png")],
+    )
+    .await;
+    let main = w.main_turn().await;
+    let images = images_in(&w.conversation());
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[0].file_name().unwrap(), "-a -b-.png");
+    for path in &images {
+        assert_eq!(std::fs::read(path).unwrap(), b"a picture");
+        assert!(main.prompt.contains(&format!("`{}`", path.display())));
+    }
+    assert!(main.prompt.contains("given its path"));
+    main.end();
+
+    let turn = w.spawn("Paint").await;
+    let task = w.until_task("Paint", TaskStatus::Running).await;
+    // Looking at what the person attached needs no permission. Anything else
+    // outside of the worktree does.
+    assert!(turn.allowed("read", &images[0].to_string_lossy()).await);
+    let folder = images[0].parent().unwrap();
+    let outside = folder.join("../../../saihai.db");
+    assert!(outside.exists());
+    let answer = turn.ask("read", &outside.to_string_lossy());
+    let item = w.until_attention("permission").await;
+    w.resolve(&item, Resolution::Allow).await.unwrap();
+    assert!(answer.await.unwrap());
+
+    w.show(&task, "Like this", vec![screenshot("c.png")])
+        .await
+        .unwrap();
+    turn.cancelled().await;
+    let turn = w.task_turn("Paint").await;
+    let image = images_in(&w.log(&task.id)).remove(0);
+    assert!(turn.prompt.starts_with("Like this\n\n"), "{}", turn.prompt);
+    assert!(turn.prompt.contains(&*image.to_string_lossy()));
+
+    let id = w.channel.id.clone();
+    w.run(|e| async move { e.remove_channel(&id).await })
+        .await
+        .unwrap();
+    assert!(!image.exists());
 }

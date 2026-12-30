@@ -31,7 +31,9 @@ impl Engine {
         let mut pulls: HashMap<String, Instant> = HashMap::new();
         let mut inbox: Option<Instant> = None;
         loop {
-            if self.sync_all.swap(false, Ordering::Relaxed) {
+            if self.sync_all.load(Ordering::Relaxed) {
+                self.syncing.store(true, Ordering::Relaxed);
+                self.sync_all.store(false, Ordering::Relaxed);
                 lists.clear();
                 pulls.clear();
                 inbox = None;
@@ -47,6 +49,9 @@ impl Engine {
             {
                 inbox = Some(Instant::now());
                 self.sync_inbox(&github).await;
+            }
+            if self.syncing.swap(false, Ordering::Relaxed) {
+                self.changed.notify_one();
             }
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_secs(5)) => {}

@@ -14,6 +14,7 @@ use super::github::*;
 use crate::state::*;
 use crate::ui::glyph::*;
 use crate::ui::parts::*;
+use crate::ui::side::Side;
 use crate::ui::theme::*;
 use crate::ui::writing::show_markdown;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
@@ -30,7 +31,11 @@ use side::{Menu, Offered};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-const ASIDE: f32 = 300.;
+const ASIDE: Side = Side {
+    name: "pull-facts",
+    usual: 300.,
+    least: 240.,
+};
 /// Below this the facts move from the side into the summary.
 const BESIDE: f32 = 860.;
 /// Text wider than this is hard to read.
@@ -319,6 +324,14 @@ impl PullScreen {
         {
             self.asking = Asking::Nothing;
         }
+        State::entity(cx).update(cx, |state, _| {
+            state.settle_ticks(|at| {
+                let id = at.comment.as_ref()?;
+                let here = at.repo == detail.repo && at.number == detail.number;
+                let comment = detail.comments.iter().find(|c| here && c.id == *id)?;
+                Some(&comment.body)
+            });
+        });
         let detail = Arc::new(detail);
         self.changes
             .update(cx, |changes, cx| changes.show(detail.clone(), cx));
@@ -416,7 +429,7 @@ impl PullScreen {
         }
         let (engine, id) = (state.engine.clone(), task.id.clone());
         self.act(
-            async move { engine.message_task(&id, &text).await },
+            async move { engine.message_task(&id, &text, vec![]).await },
             window,
             cx,
         );
@@ -551,12 +564,10 @@ impl PullScreen {
             Asking::Changes => {
                 let agent = page.task?.agent.label();
                 let blank = self.wanted.read(cx).value().trim().is_empty();
-                let send = while_busy(
-                    primary("send-changes", format!("Send to {agent}")),
-                    self.busy,
-                )
-                .when(blank, |button| button.disabled(true))
-                .on_click(cx.listener(|this, _, window, cx| this.request_changes(window, cx)));
+                let label = format!("Send to {agent} ⌘↩");
+                let send = send_button("send-changes", label, !blank && !self.busy, cx)
+                    .loading(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.request_changes(window, cx)));
                 Some(
                     div()
                         .flex()
@@ -665,10 +676,10 @@ impl PullScreen {
                 .text_color(TEXT_MUTED)
                 .child("No description.")
                 .into_any_element(),
-            body => div()
+            _ => div()
                 .text_size(px(14.))
                 .line_height(relative(1.75))
-                .child(markdown("body", body.to_string()))
+                .child(opening("body", item, cx))
                 .into_any_element(),
         };
         div()
@@ -715,7 +726,11 @@ impl Render for PullScreen {
             beside: room >= BESIDE,
         };
         let aside = page.beside && (self.embedded || State::get(cx).details_open);
-        let width = if aside { room - ASIDE } else { room };
+        let width = if aside {
+            room - ASIDE.width(room, cx)
+        } else {
+            room
+        };
         let frame = match self.embedded {
             true => div().size_full().flex(),
             false => panel(),
@@ -785,18 +800,14 @@ impl Render for PullScreen {
                     .child(self.comment.clone()),
             );
         frame.child(main).when(aside, |frame| {
-            frame.child(
-                self.facts(&page, item, cx)
-                    .id("facts")
-                    .flex_none()
-                    .w(px(ASIDE))
-                    .h_full()
-                    .overflow_y_scroll()
-                    .border_l_1()
-                    .border_color(LINE)
-                    .px(px(20.))
-                    .py(px(12.)),
-            )
+            let facts = self
+                .facts(&page, item, cx)
+                .id("facts")
+                .size_full()
+                .overflow_y_scroll()
+                .px(px(20.))
+                .py(px(12.));
+            frame.child(ASIDE.frame(room, facts, cx))
         })
     }
 }

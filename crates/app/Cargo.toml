@@ -23,8 +23,14 @@ tracing-subscriber.workspace = true
 # The parser the component library shows Markdown with.
 markdown = "1.0.0"
 gpui-kit = { version = "1.1.0", features = ["speech"] }
+# Small copies of attached images. The version GPUI decodes them with.
+image = { version = "0.25", default-features = false, features = ["png"] }
 # Shaders compiled at run time spare everyone the Metal toolchain.
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
+
+[dev-dependencies]
+# A window and a clipboard of the test's own.
+gpui-kit = { version = "1.1.0", features = ["test-support"] }
 
 [lints]
 workspace = true
