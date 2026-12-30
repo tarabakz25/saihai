@@ -15,6 +15,7 @@ use crate::ui::prose::Prose;
 use crate::ui::side::Side;
 use crate::ui::slash::SlashMenu;
 use crate::ui::theme::*;
+use crate::ui::usage::UsageMenu;
 use crate::ui::writing::show_markdown;
 use aside::{Aside, framed_diff, task_link};
 use ask::AskCard;
@@ -58,6 +59,7 @@ pub struct Thread {
     input: Entity<TextareaState>,
     slash: Entity<SlashMenu>,
     pictures: Entity<Pictures>,
+    usage: Entity<UsageMenu>,
     /// The buttons whose work is under way.
     busy: HashSet<&'static str>,
     discarding: bool,
@@ -99,6 +101,15 @@ impl Thread {
         // The agent works in a copy of the repository, so files are named in full.
         let pictures = cx.new(|cx| Pictures::new(&input, Default::default(), cx));
         cx.observe(&pictures, |_, _, cx| cx.notify()).detach();
+        let usage = {
+            let id = task_id.clone();
+            let whose = move |now: &Snapshot| {
+                let task = now.task(&id)?;
+                let own = |s: &&Session| Some(&s.id) == task.session_id.as_ref();
+                Some((task.agent, now.sessions.iter().find(own).cloned()))
+            };
+            cx.new(|cx| UsageMenu::new(&input, whose, cx))
+        };
         let list = ListState::new(0, ListAlignment::Top, px(600.));
         list.set_follow_mode(FollowMode::Tail);
         Self {
@@ -114,6 +125,7 @@ impl Thread {
             input,
             slash,
             pictures,
+            usage,
             busy: HashSet::new(),
             discarding: false,
             details: false,
@@ -691,6 +703,7 @@ impl Thread {
                                         this.pictures.update(cx, |held, cx| held.choose(window, cx))
                                     }),
                                 ))
+                                .child(self.usage.clone())
                                 .child(
                                     send_button("send", "Send", !empty && !sending, cx)
                                         .loading(sending)

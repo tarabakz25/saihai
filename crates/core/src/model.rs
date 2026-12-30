@@ -197,6 +197,35 @@ pub struct AgentOptions {
     pub efforts: HashMap<String, Efforts>,
 }
 
+/// How much of its account's limits is used, as an agent said last.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Quota {
+    /// The account as the agent names it, like "Claude Max".
+    pub account: Option<String>,
+    /// `None` when this agent cannot say. Empty when it named no limits, as
+    /// with an API key.
+    pub limits: Option<Vec<Limit>>,
+    pub read_at: Millis,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Limit {
+    pub name: String,
+    /// `None` when the agent did not say.
+    pub used_percent: Option<f64>,
+    pub resets_at: Option<Millis>,
+    pub state: LimitState,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitState {
+    #[default]
+    Fine,
+    Warning,
+    Exceeded,
+}
+
 /// What each agent can be told in each channel.
 pub type Commands = HashMap<(String, AgentKind), Arc<Vec<SlashCommand>>>;
 
@@ -786,6 +815,8 @@ pub struct Snapshot {
     pub reviews: Vec<String>,
     pub github: Arc<GithubInbox>,
     pub options: HashMap<AgentKind, AgentOptions>,
+    /// Limits belong to the account, so every channel shares them.
+    pub quota: HashMap<AgentKind, Quota>,
     /// By channel and agent: skills belong to a repository.
     pub commands: Commands,
     pub tools: Tools,

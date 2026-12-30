@@ -1,10 +1,12 @@
 //! Agents reached over the Agent Client Protocol, version 1.
 
-use super::{Access, AgentEvent, AgentHandle, LaunchSpec, Launcher, PermissionRequest, install};
+use super::{
+    Access, AgentEvent, AgentHandle, LaunchSpec, Launcher, PermissionRequest, install, quota,
+};
 use crate::git;
 use crate::mcp::SERVER_NAME;
 use crate::model::{
-    AgentKind, AgentOptions, Efforts, FileDiff, Offer, Permissions, SlashCommand, ToolState,
+    AgentKind, AgentOptions, Efforts, FileDiff, Offer, Permissions, Quota, SlashCommand, ToolState,
     ToolUse,
 };
 use crate::shell;
@@ -12,12 +14,12 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AvailableCommand, AvailableCommandInput, CancelNotification, ContentBlock, HttpHeader,
     InitializeRequest, LoadSessionRequest, McpServer, McpServerHttp, NewSessionRequest,
-    NewSessionResponse, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
-    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOptions, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionModeRequest, StopReason, SystemPrompt, TextContent, ToolCallContent, ToolCallStatus,
-    ToolCallUpdate, ToolKind,
+    NewSessionResponse, PermissionOptionKind, PromptRequest, QuotaStatusUpdateNotification,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, SystemPrompt, TextContent,
+    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
@@ -69,6 +71,7 @@ enum Command {
         model: Option<String>,
         effort: Option<String>,
     },
+    Quota(oneshot::Sender<Result<Quota>>),
     Cancel,
 }
 
@@ -147,6 +150,10 @@ impl AgentHandle for Handle {
 
     fn choose(&self, model: Option<String>, effort: Option<String>) {
         let _ = self.commands.send(Command::Choose { model, effort });
+    }
+
+    fn ask_quota(&self, answer: oneshot::Sender<Result<Quota>>) {
+        let _ = self.commands.send(Command::Quota(answer));
     }
 }
 
@@ -446,6 +453,16 @@ async fn run(
             },
             agent_client_protocol::on_receive_notification!(),
         )
+        .on_receive_notification(
+            {
+                let events = events.clone();
+                async move |notice: QuotaStatusUpdateNotification, _cx| {
+                    let _ = events.send(AgentEvent::Limits(quota::limits(notice.pools)));
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
         .on_receive_request(
             {
                 let (events, pending, tools, cwd) =
@@ -505,6 +522,7 @@ async fn converse(
         session_id,
         mut preface,
         mut options,
+        reports,
         ..
     } = session;
     while let Some(command) = inbox.recv().await {
@@ -540,6 +558,12 @@ async fn converse(
             }
             Command::Choose { model, effort } => {
                 choose(&cx, &session_id, &mut options, model, effort).await;
+            }
+            Command::Quota(answer) => {
+                let cx = cx.clone();
+                tokio::spawn(async move {
+                    let _ = answer.send(quota::ask(&cx, reports).await);
+                });
             }
             Command::Cancel => {
                 let _ = cx.send_notification(CancelNotification::new(session_id.clone()));
@@ -614,6 +638,7 @@ struct Opened {
     /// To be put in front of the first prompt.
     preface: Option<String>,
     options: Vec<SessionConfigOption>,
+    reports: quota::Reports,
 }
 
 async fn open(cx: &ConnectionTo<Agent>, spec: &LaunchSpec) -> Result<Opened> {
@@ -623,6 +648,7 @@ async fn open(cx: &ConnectionTo<Agent>, spec: &LaunchSpec) -> Result<Opened> {
         .await
         .map_err(|e| anyhow!("the agent did not answer: {e}"))?;
     let abilities = hello.agent_capabilities;
+    let reports = quota::Reports::of(&abilities);
 
     let server = McpServer::Http(McpServerHttp::new(SERVER_NAME, &spec.mcp_url).headers(vec![
         HttpHeader::new("Authorization", format!("Bearer {}", spec.mcp_token)),
@@ -715,6 +741,7 @@ async fn open(cx: &ConnectionTo<Agent>, spec: &LaunchSpec) -> Result<Opened> {
         resumed,
         preface,
         options,
+        reports,
     })
 }
 
