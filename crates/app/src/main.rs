@@ -7,6 +7,7 @@ mod sidebar;
 mod state;
 mod ui;
 
+use gpui_kit::base::{ReduceMotionPreference, set_reduce_motion_preference};
 use saihai_core::{Engine, EngineOptions};
 use state::*;
 
@@ -37,6 +38,9 @@ fn main() {
     });
     app.run(move |cx| {
         gpui_kit::init(cx);
+        // What moves here shows that something is going on, and looks stuck
+        // when it stands still. So the system's setting is not followed.
+        set_reduce_motion_preference(ReduceMotionPreference::Allow, cx);
         ui::theme::install(cx);
         match engine {
             Ok(engine) => State::install(engine, handle, cx),

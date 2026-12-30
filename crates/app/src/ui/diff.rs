@@ -174,6 +174,16 @@ pub fn body(id: impl Into<ElementId>, file: &FileDiff, on_line: Option<OnLine>) 
         })
 }
 
+/// A diff in a frame of its own, without repeating the file's name.
+pub fn framed(id: impl Into<ElementId>, file: &FileDiff) -> Div {
+    div()
+        .border_1()
+        .border_color(LINE)
+        .rounded(px(8.))
+        .overflow_hidden()
+        .child(body(id, file, None).restrict_scroll_to_axis())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

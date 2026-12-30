@@ -73,7 +73,7 @@ async fn an_agent_without_its_memory_is_told_everything() {
     let mut w = World::local().await;
     let turn = w.spawn("Memory").await;
     turn.say("I began with the door.");
-    turn.emit(saihai_core::agent::AgentEvent::Thinking);
+    turn.emit(saihai_core::agent::AgentEvent::Thinking(String::new()));
     let state = w.until("the task", |s| s.tasks.len() == 1).await;
     let task = state.tasks[0].id.clone();
     let session = state.tasks[0].session_id.clone().unwrap();

@@ -2,8 +2,9 @@
 
 use super::theme::{ACCENT, Color, GREEN, TEXT_SUB};
 use gpui_kit::*;
-use saihai_core::model::{AgentKind, Millis, now};
+use saihai_core::model::AgentKind;
 use std::borrow::Cow;
+use std::time::Duration;
 
 macro_rules! glyphs {
     ($($name:ident $size:literal $stroke:literal $path:literal;)+) => {
@@ -127,21 +128,17 @@ const FILES: [(&str, &[u8]); 6] = [
     ),
 ];
 
-/// Turns while it is shown, also where the Mac is set to reduce motion. GPUI's
-/// animations stand still there, but the system's own progress marks do not:
-/// one that stands still looks stuck.
-#[derive(IntoElement)]
-struct Turning(Svg);
-
-impl RenderOnce for Turning {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        const ROUND: Millis = 900;
-        window.request_animation_frame();
-        let turn = (now() % ROUND) as f32 / ROUND as f32;
-        self.0
-            .with_transformation(Transformation::rotate(percentage(turn)))
-    }
+/// Turns an icon for as long as it is shown.
+pub fn turning(icon: Svg) -> AnyElement {
+    icon.with_animation(
+        "turning",
+        Animation::new(Duration::from_millis(1000)).repeat(),
+        |icon, turn| icon.with_transformation(Transformation::rotate(percentage(turn))),
+    )
+    .into_any_element()
 }
+
+gpui_kit::assets::icon_assets!(MoreIcons, [Brain, Pencil, Terminal, Wrench]);
 
 /// How a sync with GitHub stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,7 +157,7 @@ pub fn sync_icon(look: SyncLook) -> AnyElement {
     };
     match look {
         SyncLook::Behind => part(3, TEXT_SUB).into_any_element(),
-        SyncLook::Working => Turning(part(2, ACCENT)).into_any_element(),
+        SyncLook::Working => turning(part(2, ACCENT)),
         SyncLook::Done => div()
             .relative()
             .flex_none()
@@ -193,7 +190,10 @@ impl AssetSource for Assets {
             return Ok(Some(Cow::Borrowed(*file)));
         }
         let Some(glyph) = Glyph::ALL.iter().find(|glyph| glyph.asset() == path) else {
-            return gpui_kit::assets::Assets.load(path);
+            return match MoreIcons.load(path)? {
+                Some(icon) => Ok(Some(icon)),
+                None => gpui_kit::assets::Assets.load(path),
+            };
         };
         let (size, stroke, lines) = glyph.drawing();
         let fill = if size == 10 { "white" } else { "none" };

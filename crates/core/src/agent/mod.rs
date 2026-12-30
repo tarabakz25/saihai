@@ -59,7 +59,8 @@ pub struct PermissionRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentEvent {
     Text(String),
-    Thinking,
+    /// What it thinks, piece by piece. Empty when it keeps that to itself.
+    Thinking(String),
     Tool(ToolUse),
     Permission(PermissionRequest),
     /// All commands it has now.
